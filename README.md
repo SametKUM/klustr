@@ -135,7 +135,7 @@ paru -S klustr-bin
 yay -S klustr-bin
 ```
 
-The [`klustr-bin`](https://aur.archlinux.org/packages/klustr-bin) PKGBUILD uses the prebuilt release tarball, so install completes in seconds. `paru -Syu` keeps it up to date.
+The [`klustr-bin`](https://aur.archlinux.org/packages/klustr-bin) PKGBUILD uses the prebuilt release tarball (amd64 and arm64), so install completes in seconds. `paru -Syu` keeps it up to date.
 
 #### Debian / Ubuntu (.deb)
 

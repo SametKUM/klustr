@@ -38,7 +38,8 @@ jobs:
           mkdir -p artifacts
           gh release download "$TAG" --dir artifacts \
             --pattern "klustr-*-darwin-arm64.tar.gz" \
-            --pattern "klustr-*-linux-amd64.tar.gz"
+            --pattern "klustr-*-linux-amd64.tar.gz" \
+            --pattern "klustr-*-linux-arm64.tar.gz"
 
       - name: Bump Homebrew cask
         env:
@@ -116,13 +117,20 @@ jobs:
             echo "Expected asset $TARBALL not found." >&2
             exit 1
           fi
+          ARM_TARBALL="artifacts/klustr-${TAG}-linux-arm64.tar.gz"
+          if [ ! -f "$ARM_TARBALL" ]; then
+            echo "Expected asset $ARM_TARBALL not found." >&2
+            exit 1
+          fi
           SHA_TARBALL=$(sha256sum "$TARBALL" | awk '{print $1}')
+          SHA_ARM_TARBALL=$(sha256sum "$ARM_TARBALL" | awk '{print $1}')
           SHA_DESKTOP=$(sha256sum build/linux/klustr.desktop | awk '{print $1}')
           SHA_PNG=$(sha256sum build/appicon.png | awk '{print $1}')
           SHA_SVG=$(sha256sum build/appicon.svg | awk '{print $1}')
           mkdir -p build/aur/rendered
           sed -e "s|@VERSION@|${VERSION}|g" \
               -e "s|@SHA_TARBALL@|${SHA_TARBALL}|g" \
+              -e "s|@SHA_ARM_TARBALL@|${SHA_ARM_TARBALL}|g" \
               -e "s|@SHA_DESKTOP@|${SHA_DESKTOP}|g" \
               -e "s|@SHA_PNG@|${SHA_PNG}|g" \
               -e "s|@SHA_SVG@|${SHA_SVG}|g" \
