@@ -1,5 +1,8 @@
 name: klustr
-arch: amd64
+# The arch comes from the workflow (amd64 or arm64, matching the runner);
+# a local nfpm run sets it by hand. nfpm expands env vars this way for
+# version: below too.
+arch: ${DEB_ARCH}
 platform: linux
 version: ${VERSION}
 section: utils
