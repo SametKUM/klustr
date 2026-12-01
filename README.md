@@ -123,9 +123,9 @@ mv klustr.app /Applications/
 open /Applications/klustr.app
 ```
 
-### Linux (amd64)
+### Linux (amd64, arm64)
 
-The Linux binary links against `webkit2gtk-4.1` + `gtk-3`. Ubuntu 24.04+, Fedora 39+, Arch and most other modern distros ship those runtime libraries by default; on Ubuntu 22.04 install `libwebkit2gtk-4.1-0 libgtk-3-0` first.
+Both arches are published; pick the one matching `uname -m` (`x86_64` → amd64, `aarch64` → arm64). The Linux binary links against `webkit2gtk-4.1` + `gtk-3`. Ubuntu 24.04+, Fedora 39+, Arch and most other modern distros ship those runtime libraries by default; on Ubuntu 22.04 install `libwebkit2gtk-4.1-0 libgtk-3-0` first.
 
 #### Arch / CachyOS / Manjaro / Endeavour (AUR)
 
@@ -143,17 +143,17 @@ The .deb pulls in the runtime dependencies automatically and registers a `klustr
 
 ```bash
 VERSION="$(curl -fsSL https://api.github.com/repos/SametKUM/klustr/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+')"
-DEB="klustr_${VERSION#v}_amd64.deb"
+DEB="klustr_${VERSION#v}_$(dpkg --print-architecture).deb"
 curl -LO "https://github.com/SametKUM/klustr/releases/download/${VERSION}/${DEB}"
 sudo apt install "./${DEB}"
 ```
 
 #### Manual (tarball)
 
-Download the latest `linux-amd64` tarball from the [Releases](https://github.com/SametKUM/klustr/releases/latest) page, then:
+Download the latest `linux-amd64` or `linux-arm64` tarball from the [Releases](https://github.com/SametKUM/klustr/releases/latest) page, then:
 
 ```bash
-tar -xzf klustr-*-linux-amd64.tar.gz
+tar -xzf klustr-*-linux-*.tar.gz
 install -Dm755 klustr ~/.local/bin/klustr
 klustr
 ```
