@@ -46,9 +46,22 @@ jobs:
           - os: windows-latest
             label: Windows (amd64)
             suffix: windows-amd64.zip
+          # deb_arch and elf_arch carry the Debian/ELF spelling of the arch:
+          # nfpm takes the first for the package metadata, the arch check
+          # below takes the second because `file` names arm64 "ARM aarch64".
           - os: ubuntu-24.04
             label: Linux (amd64)
             suffix: linux-amd64.tar.gz
+            deb_arch: amd64
+            elf_arch: x86-64
+          # GitHub's free arm64 runner (public repos): the GTK/WebKit build
+          # happens natively there, so the Linux steps below test with
+          # startsWith() rather than an exact runner match.
+          - os: ubuntu-24.04-arm
+            label: Linux (arm64)
+            suffix: linux-arm64.tar.gz
+            deb_arch: arm64
+            elf_arch: ARM aarch64
     runs-on: ${{ matrix.os }}
     environment: release
     steps:
@@ -70,7 +83,7 @@ jobs:
       # Before the Wails CLI install, which builds against these headers on
       # Linux as the app does.
       - uses: ./.github/actions/linux-build-deps
-        if: matrix.os == 'ubuntu-24.04'
+        if: startsWith(matrix.os, 'ubuntu-24.04')
 
       # The build runs through `wails3 task`, and the CLI generates the
       # Windows syso and the macOS icon. It tracks the library version in
@@ -109,6 +122,7 @@ jobs:
         shell: bash
         env:
           SUFFIX: ${{ matrix.suffix }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -138,8 +152,13 @@ jobs:
           # The escape matters: a bare ~ in the replacement is tilde-expanded.
           DEB_VERSION="${VERSION#v}"
           DEB_VERSION="${DEB_VERSION/-/\~}"
-          echo "deb_version=${DEB_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "deb_name=klustr_${DEB_VERSION}_amd64.deb" >> "$GITHUB_OUTPUT"
+          # Only the Linux matrix entries set deb_arch, so only they emit
+          # deb outputs; steps keyed on those outputs are condition-guarded
+          # the same way.
+          if [ -n "${DEB_ARCH:-}" ]; then
+            echo "deb_version=${DEB_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "deb_name=klustr_${DEB_VERSION}_${DEB_ARCH}.deb" >> "$GITHUB_OUTPUT"
+          fi
 
       # Taskfile.yml's build task builds for the runner's OS into build/bin:
       # klustr.app, klustr.exe or klustr. KLUSTR_VERSION goes into the app
@@ -254,7 +273,7 @@ jobs:
           }
 
       - name: Package Linux
-        if: matrix.os == 'ubuntu-24.04'
+        if: startsWith(matrix.os, 'ubuntu-24.04')
         shell: bash
         env:
           ARTIFACT: ${{ steps.meta.outputs.name }}
@@ -264,12 +283,13 @@ jobs:
           tar -czf "$ARTIFACT" klustr LICENSE NOTICE
 
       - name: Build Linux .deb
-        if: matrix.os == 'ubuntu-24.04'
+        if: startsWith(matrix.os, 'ubuntu-24.04')
         shell: bash
         env:
           NFPM_VERSION: "2.46.3"
           VERSION: ${{ steps.meta.outputs.deb_version }}
           DEB_NAME: ${{ steps.meta.outputs.deb_name }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           set -euo pipefail
           # go install verifies against sum.golang.org, which a GitHub release
@@ -281,15 +301,17 @@ jobs:
             --target "build/bin/${DEB_NAME}"
 
       - name: Verify Linux packages
-        if: matrix.os == 'ubuntu-24.04'
+        if: startsWith(matrix.os, 'ubuntu-24.04')
         shell: bash
         env:
           ARTIFACT: ${{ steps.meta.outputs.name }}
           DEB_NAME: ${{ steps.meta.outputs.deb_name }}
           DEB_VERSION: ${{ steps.meta.outputs.deb_version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          ELF_ARCH: ${{ matrix.elf_arch }}
         run: |
           set -euo pipefail
-          file build/bin/klustr | grep -q 'ELF 64-bit LSB.*x86-64'
+          file build/bin/klustr | grep -q "ELF 64-bit LSB.*${ELF_ARCH}"
           # grep must drain tar and dpkg-deb output; -q closes the pipe early
           # under pipefail.
           tar -tzf "build/bin/${ARTIFACT}" | grep -x klustr >/dev/null
@@ -299,8 +321,10 @@ jobs:
           dpkg-deb --contents "build/bin/${DEB_NAME}" | grep -F './usr/bin/klustr' >/dev/null
           dpkg-deb --contents "build/bin/${DEB_NAME}" | grep -F './usr/share/doc/klustr/LICENSE' >/dev/null
           dpkg-deb --contents "build/bin/${DEB_NAME}" | grep -F './usr/share/doc/klustr/NOTICE' >/dev/null
-          # The filename and the control field must agree, and a prerelease
-          # must sort below the release it precedes.
+          # The filename, the control fields and the tarball binary must all
+          # agree, and a prerelease must sort below the release it precedes.
+          PKG_ARCH=$(dpkg-deb --field "build/bin/${DEB_NAME}" Architecture)
+          [ "$PKG_ARCH" = "$DEB_ARCH" ]
           PKG_VERSION=$(dpkg-deb --field "build/bin/${DEB_NAME}" Version)
           [ "$PKG_VERSION" = "$DEB_VERSION" ]
           BASE="${DEB_VERSION%%[~+]*}"
@@ -318,7 +342,7 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      - if: matrix.os == 'ubuntu-24.04'
+      - if: startsWith(matrix.os, 'ubuntu-24.04')
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.meta.outputs.deb_name }}
@@ -365,7 +389,9 @@ jobs:
           files: |
             artifacts/klustr-*-darwin-arm64.tar.gz
             artifacts/klustr-*-linux-amd64.tar.gz
+            artifacts/klustr-*-linux-arm64.tar.gz
             artifacts/klustr_*_amd64.deb
+            artifacts/klustr_*_arm64.deb
             artifacts/klustr-*-windows-amd64.zip
             artifacts/SHA256SUMS
           generate_release_notes: true

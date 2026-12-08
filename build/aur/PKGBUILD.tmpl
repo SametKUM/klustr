@@ -3,7 +3,7 @@ pkgname=klustr-bin
 pkgver=@VERSION@
 pkgrel=1
 pkgdesc="Native Kubernetes desktop client — multi-context cluster management with live updates, logs, exec, port-forward, RBAC, CRDs, Helm, Argo CD and Gateway API support"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/SametKUM/klustr"
 license=('Apache-2.0')
 depends=('webkit2gtk-4.1' 'gtk3')
@@ -12,11 +12,21 @@ conflicts=('klustr')
 # Every local filename carries ${pkgver}: makepkg reuses any same-named file
 # already in the build directory instead of re-downloading it, so an unversioned
 # name serves a stale icon from an older release and fails the checksum.
-source=("klustr-v${pkgver}-linux-amd64.tar.gz::${url}/releases/download/v${pkgver}/klustr-v${pkgver}-linux-amd64.tar.gz"
+# Per-arch arrays replace `source` wholesale, so the shared desktop entry and
+# icons repeat in each.
+source_x86_64=("klustr-v${pkgver}-linux-amd64.tar.gz::${url}/releases/download/v${pkgver}/klustr-v${pkgver}-linux-amd64.tar.gz"
         "klustr-${pkgver}.desktop::${url}/raw/v${pkgver}/build/linux/klustr.desktop"
         "klustr-${pkgver}.png::${url}/raw/v${pkgver}/build/appicon.png"
         "klustr-${pkgver}.svg::${url}/raw/v${pkgver}/build/appicon.svg")
-sha256sums=('@SHA_TARBALL@'
+source_aarch64=("klustr-v${pkgver}-linux-arm64.tar.gz::${url}/releases/download/v${pkgver}/klustr-v${pkgver}-linux-arm64.tar.gz"
+        "klustr-${pkgver}.desktop::${url}/raw/v${pkgver}/build/linux/klustr.desktop"
+        "klustr-${pkgver}.png::${url}/raw/v${pkgver}/build/appicon.png"
+        "klustr-${pkgver}.svg::${url}/raw/v${pkgver}/build/appicon.svg")
+sha256sums_x86_64=('@SHA_TARBALL@'
+            '@SHA_DESKTOP@'
+            '@SHA_PNG@'
+            '@SHA_SVG@')
+sha256sums_aarch64=('@SHA_ARM_TARBALL@'
             '@SHA_DESKTOP@'
             '@SHA_PNG@'
             '@SHA_SVG@')
