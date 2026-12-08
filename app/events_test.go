@@ -103,13 +103,19 @@ func TestEventArgsSurviveWailsTransport(t *testing.T) {
 		Lines   []string `json:"lines"`
 	}
 	cases := map[string]any{
-		"starship prompt": "\x1b[38;2;255;140;0m\U0000E0B6 \U000F033D ~ \U000F10FE bitaksi-data \U0000F017 00:00\x1b[0m\r\n",
-		"emoji and tags":  "\U0001F680 \U0001FAE9 \U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F",
-		"log lines":       []string{"plain", "icon \U000F033D", ""},
-		"struct":          row{Name: "web", Message: "ready \U000F10FE", Lines: []string{"\U000F0001"}},
-		"js specials":     `quote ' " back \ <script> & = ` + "\U00002028\U00002029\x00\x07",
-		"bmp only":        "çğışöü \U00002500\U00002502 \U0000E0B0",
-		"invalid utf-8":   "tail \xf0\x9f",
+		"starship prompt":    "\x1b[38;2;255;140;0m\U0000E0B6 \U000F033D ~ \U000F10FE prod-cluster \U0000F017 00:00\x1b[0m\r\n",
+		"emoji and tags":     "\U0001F680 \U0001FAE9 \U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F",
+		"zwj sequences":      "\U0001F469\U0000200D\U0001F4BB \U0001F3F3\U0000FE0F\U0000200D\U0001F308 \U0001F468\U0001F3FD\U0000200D\U0001F527",
+		"combining marks":    "e\U00000301 a\U00000308 \U00000928\U0000093F \U00000627\U0000064E",
+		"wide cjk":           "日本語 한국어 \U00020BB7\U0002A6B2",
+		"osc hyperlink":      "\x1b]8;;https://example.com/logs\x1b\\open logs \U000F0337\x1b]8;;\x1b\\",
+		"cursor control":     "\x1b[2K\r\x1b[1A\x1b[38;5;82m\U000F012C done\x1b[0m\x1b[K",
+		"escaped surrogates": `not an emoji: \ud83d\ude80 \u2028`,
+		"log lines":          []string{"plain", "icon \U000F033D", ""},
+		"struct":             row{Name: "web", Message: "ready \U000F10FE", Lines: []string{"\U000F0001"}},
+		"js specials":        `quote ' " back \ <script> & = ` + "\U00002028\U00002029\x00\x07",
+		"bmp only":           "çğışöü \U00002500\U00002502 \U0000E0B0",
+		"invalid utf-8":      "tail \xf0\x9f",
 	}
 	for name, v := range cases {
 		t.Run(name, func(t *testing.T) {
