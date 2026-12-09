@@ -1,0 +1,87 @@
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SecretDetailBody } from './SecretDetailBody'
+
+const { revealSecretValue, patchSecretValue, settings } = vi.hoisted(() => ({
+  revealSecretValue: vi.fn(),
+  patchSecretValue: vi.fn(),
+  settings: { globalReadOnly: false },
+}))
+
+vi.mock('@/lib/api', () => ({ api: { revealSecretValue, patchSecretValue } }))
+vi.mock('@/store/ui', () => ({ useUIStore: (select: (state: typeof settings) => unknown) => select(settings) }))
+vi.mock('@/features/_shared/useResourceDetail', () => ({
+  useResourceDetail: () => ({
+    detail: { uid: 'example-id', type: 'Opaque', keys: [{ key: 'config.txt', size: 6 }] },
+    error: null,
+  }),
+}))
+
+describe('Secret Overview value editing', () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  const render = () => act(() => root.render(
+    <SecretDetailBody contextName="test-context" namespace="example" name="sample" />,
+  ))
+  const edit = () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit config.txt"]')!
+
+  const reveal = async () => {
+    const button = [...container.querySelectorAll('button')].find((candidate) => candidate.textContent === 'Reveal')!
+    await act(async () => button.click())
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    settings.globalReadOnly = false
+    revealSecretValue.mockReset().mockResolvedValue({ value: 'before', binary: false })
+    patchSecretValue.mockReset().mockResolvedValue(undefined)
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(() => {
+    act(() => root.unmount())
+    container.remove()
+    vi.useRealTimers()
+  })
+
+  it('keeps a multiline draft through re-masking and clears it after saving', async () => {
+    render()
+    expect(edit().disabled).toBe(true)
+    await reveal()
+    expect(edit().disabled).toBe(false)
+    act(() => edit().click())
+    const textarea = container.querySelector('textarea')!
+    expect(textarea.value).toBe('before')
+    const replacement = ' first\nsecond \n'
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, replacement)
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    act(() => { vi.advanceTimersByTime(30_000) })
+    expect(container.querySelector('textarea')?.value).toBe(replacement)
+    const save = container.querySelector<HTMLButtonElement>('button[type="submit"]')!
+    await act(async () => save.click())
+    expect(patchSecretValue).toHaveBeenCalledExactlyOnceWith('test-context', 'example', 'sample', 'config.txt', replacement)
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(container.textContent).not.toContain('before')
+    expect(edit().disabled).toBe(true)
+  })
+
+  it('disables editing for binary values and read-only mode', async () => {
+    revealSecretValue.mockResolvedValueOnce({ value: '/w==', binary: true })
+    render()
+    await reveal()
+    expect(edit().disabled).toBe(true)
+    const hide = [...container.querySelectorAll('button')].find((candidate) => candidate.textContent === 'Hide')!
+    act(() => hide.click())
+    settings.globalReadOnly = true
+    render()
+    await reveal()
+    expect(edit().disabled).toBe(true)
+    expect(patchSecretValue).not.toHaveBeenCalled()
+  })
+})

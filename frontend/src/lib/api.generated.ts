@@ -691,6 +691,7 @@ export const generatedApi = {
   openPodExecInSystemTerminal: call(bindings.OpenPodExecInSystemTerminal),
   patchDeploymentPaused: call(bindings.PatchDeploymentPaused),
   patchHPAReplicas: call(bindings.PatchHPAReplicas),
+  patchSecretValue: call(bindings.PatchSecretValue),
   pauseKEDAScaledObject: call(bindings.PauseKEDAScaledObject),
   pingContext: call(bindings.PingContext),
   podLogTargets: call(bindings.PodLogTargets),

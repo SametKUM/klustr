@@ -1258,6 +1258,10 @@ export function PatchHPAReplicas(contextName: string, $namespace: string, name: 
     return $Call.ByID(3368404537, contextName, $namespace, name, minReplicas, maxReplicas);
 }
 
+export function PatchSecretValue(contextName: string, $namespace: string, name: string, key: string, value: string): $CancellablePromise<void> {
+    return $Call.ByID(615622718, contextName, $namespace, name, key, value);
+}
+
 export function PauseKEDAScaledObject(contextName: string, $namespace: string, name: string, replicas: number): $CancellablePromise<void> {
     return $Call.ByID(1861190523, contextName, $namespace, name, replicas);
 }

@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Copy, Eye, EyeOff } from 'lucide-react'
+import { Check, Copy, Eye, EyeOff, Pencil } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
+import { Textarea } from '@/components/ui/textarea'
 import { api, type SecretDetail } from '@/lib/api'
 import { formatAge } from '@/lib/time'
 import { Chips, ErrorBox, Field, MaybeSection, Section, Td, Th } from '@/features/_shared/DetailPrimitives'
 import { useResourceDetail } from '@/features/_shared/useResourceDetail'
+import { useUIStore } from '@/store/ui'
 
 function shortenSecretType(t: string): string {
   const slash = t.indexOf('/')
@@ -25,15 +27,20 @@ function SecretValueRow({
   name,
   secretKey,
   size,
+  readOnly,
 }: {
   contextName: string
   namespace: string
   name: string
   secretKey: string
   size: number
+  readOnly: boolean
 }) {
   const [state, setState] = useState<RevealState>({ status: 'hidden' })
   const [justCopied, setJustCopied] = useState(false)
+  const [draft, setDraft] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const canEdit = !!contextName && !readOnly && state.status === 'shown' && !state.binary
 
   // Re-mask a revealed value after a short window so decoded secret material
   // doesn't sit on screen indefinitely (shoulder-surfing). Resets on each
@@ -56,6 +63,26 @@ function SecretValueRow({
 
   const hide = () => setState({ status: 'hidden' })
 
+  const closeEditor = () => {
+    setDraft(null)
+    hide()
+  }
+
+  const save = async () => {
+    if (draft === null || saving || readOnly) return
+    setSaving(true)
+    try {
+      // Keep the replacement out of the shared mutation cache.
+      await api.patchSecretValue(contextName, namespace, name, secretKey, draft)
+      closeEditor()
+      toast.success('Secret value saved')
+    } catch (err) {
+      toast.error(String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const copy = async () => {
     if (state.status !== 'shown') return
     try {
@@ -72,7 +99,36 @@ function SecretValueRow({
       <Td className="font-mono align-top">{secretKey}</Td>
       <Td className="align-top whitespace-nowrap text-muted-foreground">{`${size} bytes`}</Td>
       <Td className="align-top">
-        {state.status === 'hidden' && (
+        {draft !== null && (
+          <form
+            className="min-w-36 space-y-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void save()
+            }}
+          >
+            <Textarea
+              aria-label={`New value for ${secretKey}`}
+              autoComplete="off"
+              autoFocus
+              className="allow-select font-mono text-xs"
+              disabled={saving || readOnly}
+              rows={4}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+            <div className="flex items-center gap-1">
+              <Button type="submit" size="xs" disabled={saving || readOnly}>
+                {saving && <Spinner size="sm" />}
+                Save
+              </Button>
+              <Button type="button" size="xs" variant="ghost" onClick={closeEditor} disabled={saving}>
+                Cancel
+              </Button>
+            </div>
+          </form>
+        )}
+        {draft === null && state.status === 'hidden' && (
           <span className="select-none font-mono tracking-widest text-muted-foreground">••••••••</span>
         )}
         {state.status === 'loading' && (
@@ -81,7 +137,7 @@ function SecretValueRow({
             Reading…
           </span>
         )}
-        {state.status === 'shown' && (
+        {draft === null && state.status === 'shown' && (
           <div className="space-y-1">
             {state.binary && (
               <span className="inline-block rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
@@ -98,36 +154,51 @@ function SecretValueRow({
         )}
       </Td>
       <Td className="align-top whitespace-nowrap text-right">
-        <div className="flex items-center justify-end gap-1">
-          {state.status === 'shown' && (
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              aria-label="Copy value"
-              onClick={copy}
-            >
-              {justCopied ? <Check className="text-emerald-500" /> : <Copy />}
-            </Button>
-          )}
-          {state.status === 'shown' ? (
-            <Button type="button" size="xs" variant="ghost" onClick={hide}>
-              <EyeOff />
-              Hide
-            </Button>
-          ) : (
+        {draft === null && (
+          <div className="flex flex-wrap items-center justify-end gap-1">
+            {state.status === 'shown' && (
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label="Copy value"
+                onClick={copy}
+              >
+                {justCopied ? <Check className="text-emerald-500" /> : <Copy />}
+              </Button>
+            )}
+            {state.status === 'shown' ? (
+              <Button type="button" size="xs" variant="ghost" onClick={hide}>
+                <EyeOff />
+                Hide
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={reveal}
+                disabled={state.status === 'loading'}
+              >
+                <Eye />
+                Reveal
+              </Button>
+            )}
             <Button
               type="button"
               size="xs"
               variant="ghost"
-              onClick={reveal}
-              disabled={state.status === 'loading'}
+              aria-label={`Edit ${secretKey}`}
+              disabled={!canEdit}
+              onClick={() => {
+                if (canEdit) setDraft(state.value)
+              }}
             >
-              <Eye />
-              Reveal
+              <Pencil />
+              Edit
             </Button>
-          )}
-        </div>
+          </div>
+        )}
       </Td>
     </tr>
   )
@@ -142,6 +213,7 @@ export function SecretDetailBody({
   namespace: string
   name: string
 }) {
+  const readOnly = useUIStore((state) => state.globalReadOnly)
   const load = useCallback((ctx: string) => api.getSecret(ctx, namespace, name), [namespace, name])
   const { detail, error } = useResourceDetail<SecretDetail>(contextName, 'Secret', namespace, name, load)
   if (error) return <ErrorBox>{error}</ErrorBox>
@@ -168,12 +240,13 @@ export function SecretDetailBody({
               <tbody>
                 {detail.keys.map((k) => (
                   <SecretValueRow
-                    key={k.key}
+                    key={JSON.stringify([contextName, namespace, name, detail.uid, k.key])}
                     contextName={contextName ?? ''}
                     namespace={namespace}
                     name={name}
                     secretKey={k.key}
                     size={k.size}
+                    readOnly={readOnly}
                   />
                 ))}
               </tbody>
