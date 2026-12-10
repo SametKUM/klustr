@@ -115,7 +115,9 @@ function SecretValueRow({
               aria-label={`New value for ${secretKey}`}
               autoComplete="off"
               autoFocus
-              className="allow-select font-mono text-xs"
+              // A content-sized textarea grows as wide as an unbroken value
+              // and pushes the table past the panel; keep it to the cell.
+              className="allow-select field-sizing-fixed break-all font-mono text-xs"
               disabled={saving || readOnly}
               rows={4}
               value={draft}
