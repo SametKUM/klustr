@@ -1,6 +1,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ResourceManager } from '@/lib/api'
+import { ResourceManagersContext } from '@/features/_shared/useResourceManagers'
 import { SecretDetailBody } from './SecretDetailBody'
 
 const { revealSecretValue, patchSecretValue, settings } = vi.hoisted(() => ({
@@ -22,8 +24,10 @@ describe('Secret Overview value editing', () => {
   let container: HTMLDivElement
   let root: Root
 
-  const render = () => act(() => root.render(
-    <SecretDetailBody contextName="test-context" namespace="example" name="sample" />,
+  const render = (managers: ResourceManager[] = []) => act(() => root.render(
+    <ResourceManagersContext.Provider value={managers}>
+      <SecretDetailBody contextName="test-context" namespace="example" name="sample" />
+    </ResourceManagersContext.Provider>,
   ))
   const edit = () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit config.txt"]')!
 
@@ -83,5 +87,25 @@ describe('Secret Overview value editing', () => {
     await reveal()
     expect(edit().disabled).toBe(true)
     expect(patchSecretValue).not.toHaveBeenCalled()
+  })
+
+  it('warns in the editor when an owner will revert the value', async () => {
+    const argo = {
+      tool: 'argocd',
+      kind: 'Application',
+      context: 'test-context',
+      namespace: 'argocd',
+      name: 'example-app',
+      revertsDrift: true,
+      revertReason: 'self-heal is on',
+      ignoredFields: [],
+    } as unknown as ResourceManager
+    const warning = () => container.querySelector('[role="note"]')
+    render([argo])
+    await reveal()
+    act(() => edit().click())
+    expect(warning()?.textContent).toContain('will revert this change because self-heal is on')
+    render([{ ...argo, ignoredFields: ['/data'] }])
+    expect(warning()).toBeNull()
   })
 })

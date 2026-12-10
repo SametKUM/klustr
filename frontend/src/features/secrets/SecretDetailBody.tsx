@@ -7,7 +7,9 @@ import { Textarea } from '@/components/ui/textarea'
 import { api, type SecretDetail } from '@/lib/api'
 import { formatAge } from '@/lib/time'
 import { Chips, ErrorBox, Field, MaybeSection, Section, Td, Th } from '@/features/_shared/DetailPrimitives'
+import { GitOpsRevertWarning } from '@/features/_shared/GitOpsRevertWarning'
 import { useResourceDetail } from '@/features/_shared/useResourceDetail'
+import { useManagers } from '@/features/_shared/useResourceManagers'
 import { useUIStore } from '@/store/ui'
 
 function shortenSecretType(t: string): string {
@@ -40,6 +42,7 @@ function SecretValueRow({
   const [justCopied, setJustCopied] = useState(false)
   const [draft, setDraft] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const managers = useManagers()
   const canEdit = !!contextName && !readOnly && state.status === 'shown' && !state.binary
 
   // Re-mask a revealed value after a short window so decoded secret material
@@ -107,6 +110,7 @@ function SecretValueRow({
               void save()
             }}
           >
+            <GitOpsRevertWarning managers={managers} field={`/data/${secretKey}`} className="rounded border p-2" />
             <Textarea
               aria-label={`New value for ${secretKey}`}
               autoComplete="off"
