@@ -289,6 +289,10 @@ func (a *App) RevealSecretValue(contextName, namespace, name, key string) (kube.
 	return a.clients.SecretValue(a.ctx, contextName, namespace, name, key)
 }
 
+func (a *App) PatchSecretValue(contextName, namespace, name, key, value string) error {
+	return a.clients.PatchSecretValue(a.ctx, contextName, namespace, name, key, value)
+}
+
 func (a *App) GetIngress(contextName, namespace, name string) (*kube.IngressDetail, error) {
 	return a.clients.Ingress(contextName, namespace, name)
 }
