@@ -43,7 +43,8 @@ function SecretValueRow({
   const [draft, setDraft] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const managers = useManagers()
-  const canEdit = !!contextName && !readOnly && state.status === 'shown' && !state.binary
+  const binary = state.status === 'shown' && state.binary
+  const canEdit = !!contextName && !readOnly && state.status !== 'loading' && !binary
 
   // Re-mask a revealed value after a short window so decoded secret material
   // doesn't sit on screen indefinitely (shoulder-surfing). Resets on each
@@ -59,9 +60,18 @@ function SecretValueRow({
     try {
       const res = await api.revealSecretValue(contextName, namespace, name, secretKey)
       setState({ status: 'shown', value: res.value, binary: res.binary })
+      return res
     } catch (e) {
       setState({ status: 'error', message: String(e) })
+      return null
     }
+  }
+
+  // Edit reads the value itself; a binary one stays revealed with its label
+  // instead of opening the editor.
+  const startEditing = async () => {
+    const res = state.status === 'shown' ? state : await reveal()
+    if (res && !res.binary) setDraft(res.value)
   }
 
   const hide = () => setState({ status: 'hidden' })
@@ -196,9 +206,14 @@ function SecretValueRow({
               variant="ghost"
               aria-label={`Edit ${secretKey}`}
               disabled={!canEdit}
-              onClick={() => {
-                if (canEdit) setDraft(state.value)
-              }}
+              title={
+                readOnly
+                  ? 'Read-only mode — editing is disabled'
+                  : binary
+                    ? 'Binary values can only be edited in YAML'
+                    : undefined
+              }
+              onClick={() => void startEditing()}
             >
               <Pencil />
               Edit

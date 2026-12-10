@@ -54,10 +54,9 @@ describe('Secret Overview value editing', () => {
 
   it('keeps a multiline draft through re-masking and clears it after saving', async () => {
     render()
-    expect(edit().disabled).toBe(true)
-    await reveal()
     expect(edit().disabled).toBe(false)
-    act(() => edit().click())
+    await act(async () => edit().click())
+    expect(revealSecretValue).toHaveBeenCalledOnce()
     const textarea = container.querySelector('textarea')!
     expect(textarea.value).toBe('before')
     const replacement = ' first\nsecond \n'
@@ -72,20 +71,23 @@ describe('Secret Overview value editing', () => {
     expect(patchSecretValue).toHaveBeenCalledExactlyOnceWith('test-context', 'example', 'sample', 'config.txt', replacement)
     expect(container.querySelector('textarea')).toBeNull()
     expect(container.textContent).not.toContain('before')
-    expect(edit().disabled).toBe(true)
+    expect(edit().disabled).toBe(false)
   })
 
-  it('disables editing for binary values and read-only mode', async () => {
+  it('reveals a binary value instead of editing it, and disables editing in read-only mode', async () => {
     revealSecretValue.mockResolvedValueOnce({ value: '/w==', binary: true })
     render()
-    await reveal()
+    await act(async () => edit().click())
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(container.textContent).toContain('binary — shown as base64')
     expect(edit().disabled).toBe(true)
+    expect(edit().title).toBe('Binary values can only be edited in YAML')
     const hide = [...container.querySelectorAll('button')].find((candidate) => candidate.textContent === 'Hide')!
     act(() => hide.click())
     settings.globalReadOnly = true
     render()
-    await reveal()
     expect(edit().disabled).toBe(true)
+    expect(edit().title).toBe('Read-only mode — editing is disabled')
     expect(patchSecretValue).not.toHaveBeenCalled()
   })
 
@@ -103,7 +105,8 @@ describe('Secret Overview value editing', () => {
     const warning = () => container.querySelector('[role="note"]')
     render([argo])
     await reveal()
-    act(() => edit().click())
+    await act(async () => edit().click())
+    expect(revealSecretValue).toHaveBeenCalledOnce()
     expect(warning()?.textContent).toContain('will revert this change because self-heal is on')
     render([{ ...argo, ignoredFields: ['/data'] }])
     expect(warning()).toBeNull()
