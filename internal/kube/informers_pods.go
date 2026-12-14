@@ -3,6 +3,7 @@ package kube
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -254,11 +255,18 @@ func (w *contextWatcher) replicaSetController(namespace, name string) *OwnerRef 
 	return controllerOwnerRef(rs.OwnerReferences)
 }
 
-func (w *contextWatcher) containerDetails(pod *corev1.Pod, specs []corev1.Container, statuses []corev1.ContainerStatus) []ContainerDetail {
-	byName := make(map[string]corev1.ContainerStatus, len(statuses))
-	for _, s := range statuses {
-		byName[s.Name] = s
+// Statuses can arrive in a different order from the spec. Keep read-only
+// pointers into the snapshot to avoid copying a large status for each lookup.
+func containerStatusesByName(statuses []corev1.ContainerStatus) map[string]*corev1.ContainerStatus {
+	byName := make(map[string]*corev1.ContainerStatus, len(statuses))
+	for i := range statuses {
+		byName[statuses[i].Name] = &statuses[i]
 	}
+	return byName
+}
+
+func (w *contextWatcher) containerDetails(pod *corev1.Pod, specs []corev1.Container, statuses []corev1.ContainerStatus) []ContainerDetail {
+	byName := containerStatusesByName(statuses)
 	out := make([]ContainerDetail, 0, len(specs))
 	for i := range specs {
 		c := &specs[i]
@@ -691,25 +699,29 @@ func podInfosFrom(pods []*corev1.Pod) []PodInfo {
 	return out
 }
 
-func podInfoFrom(p *corev1.Pod) PodInfo {
-	ready, total := 0, len(p.Spec.Containers)
-	var restarts int32
-	for _, cs := range p.Status.ContainerStatuses {
+func podContainerCounts(p *corev1.Pod) (ready int, restarts int32) {
+	for i := range p.Status.ContainerStatuses {
+		cs := &p.Status.ContainerStatuses[i]
 		if cs.Ready {
 			ready++
 		}
 		restarts += cs.RestartCount
 	}
+	return ready, restarts
+}
+
+func podInfoFrom(p *corev1.Pod) PodInfo {
+	ready, restarts := podContainerCounts(p)
 	// Fold in init/sidecar restarts the way kubectl's RESTARTS column does, so a
 	// crash-looping init container or a restarting native sidecar isn't hidden
 	// as 0. The Ready count/denominator stays over regular containers only.
-	for _, cs := range p.Status.InitContainerStatuses {
-		restarts += cs.RestartCount
+	for i := range p.Status.InitContainerStatuses {
+		restarts += p.Status.InitContainerStatuses[i].RestartCount
 	}
 	cpuReq, cpuLim, memReq, memLim := podResourceTotals(p)
 	hasPorts := false
-	for _, c := range p.Spec.Containers {
-		if len(c.Ports) > 0 {
+	for i := range p.Spec.Containers {
+		if len(p.Spec.Containers[i].Ports) > 0 {
 			hasPorts = true
 			break
 		}
@@ -718,7 +730,7 @@ func podInfoFrom(p *corev1.Pod) PodInfo {
 		Name:         p.Name,
 		Namespace:    p.Namespace,
 		Status:       derivePodStatus(p),
-		Ready:        fmt.Sprintf("%d/%d", ready, total),
+		Ready:        strconv.Itoa(ready) + "/" + strconv.Itoa(len(p.Spec.Containers)),
 		Restarts:     restarts,
 		Node:         p.Spec.NodeName,
 		PodIP:        p.Status.PodIP,
@@ -736,29 +748,18 @@ func podInfoFrom(p *corev1.Pod) PodInfo {
 // regular containers first then init containers so the row of squares reads as
 // "app health, then the init chain behind it".
 func podContainerBriefs(p *corev1.Pod) []PodContainerBrief {
-	regStatus := make(map[string]corev1.ContainerStatus, len(p.Status.ContainerStatuses))
-	for _, s := range p.Status.ContainerStatuses {
-		regStatus[s.Name] = s
-	}
-	initStatus := make(map[string]corev1.ContainerStatus, len(p.Status.InitContainerStatuses))
-	for _, s := range p.Status.InitContainerStatuses {
-		initStatus[s.Name] = s
-	}
+	regStatus := containerStatusesByName(p.Status.ContainerStatuses)
+	initStatus := containerStatusesByName(p.Status.InitContainerStatuses)
 	out := make([]PodContainerBrief, 0, len(p.Spec.Containers)+len(p.Spec.InitContainers))
-	for _, c := range p.Spec.Containers {
-		out = append(out, containerBrief(c.Name, lookupStatus(regStatus, c.Name), false))
+	for i := range p.Spec.Containers {
+		name := p.Spec.Containers[i].Name
+		out = append(out, containerBrief(name, regStatus[name], false))
 	}
-	for _, c := range p.Spec.InitContainers {
-		out = append(out, containerBrief(c.Name, lookupStatus(initStatus, c.Name), true))
+	for i := range p.Spec.InitContainers {
+		name := p.Spec.InitContainers[i].Name
+		out = append(out, containerBrief(name, initStatus[name], true))
 	}
 	return out
-}
-
-func lookupStatus(byName map[string]corev1.ContainerStatus, name string) *corev1.ContainerStatus {
-	if s, ok := byName[name]; ok {
-		return &s
-	}
-	return nil
 }
 
 func containerBrief(name string, st *corev1.ContainerStatus, init bool) PodContainerBrief {
@@ -819,7 +820,7 @@ func isFailureReason(reason string) bool {
 func podResourceTotals(p *corev1.Pod) (cpuReq, cpuLim, memReq, memLim int64) {
 	type res struct{ cpuReq, cpuLim, memReq, memLim int64 }
 	cpuUnbounded, memUnbounded := false, false
-	get := func(c corev1.Container) res {
+	get := func(c *corev1.Container) res {
 		var r res
 		if q, ok := c.Resources.Requests[corev1.ResourceCPU]; ok {
 			r.cpuReq = q.MilliValue()
@@ -841,14 +842,15 @@ func podResourceTotals(p *corev1.Pod) (cpuReq, cpuLim, memReq, memLim int64) {
 	}
 
 	var base, sidecar, initMax res
-	for _, c := range p.Spec.Containers {
-		r := get(c)
+	for i := range p.Spec.Containers {
+		r := get(&p.Spec.Containers[i])
 		base.cpuReq += r.cpuReq
 		base.cpuLim += r.cpuLim
 		base.memReq += r.memReq
 		base.memLim += r.memLim
 	}
-	for _, c := range p.Spec.InitContainers {
+	for i := range p.Spec.InitContainers {
+		c := &p.Spec.InitContainers[i]
 		r := get(c)
 		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
 			sidecar.cpuReq += r.cpuReq
@@ -911,7 +913,8 @@ func derivePodStatus(p *corev1.Pod) string {
 		}
 	}
 
-	for i, init := range p.Status.InitContainerStatuses {
+	for i := range p.Status.InitContainerStatuses {
+		init := &p.Status.InitContainerStatuses[i]
 		switch {
 		case init.State.Terminated != nil && init.State.Terminated.ExitCode == 0:
 			continue
@@ -938,7 +941,7 @@ func derivePodStatus(p *corev1.Pod) string {
 	reason := ""
 	hasRunning := false
 	for i := len(p.Status.ContainerStatuses) - 1; i >= 0; i-- {
-		c := p.Status.ContainerStatuses[i]
+		c := &p.Status.ContainerStatuses[i]
 		switch {
 		case c.State.Waiting != nil && c.State.Waiting.Reason != "":
 			reason = c.State.Waiting.Reason

@@ -29,37 +29,32 @@ export function applyDeltaToList<T extends Identified>(
   if (upserts.length === 0 && removed.length === 0) {
     return base as T[]
   }
-  // base is already sorted (the backend lister sorts, and this function keeps
-  // it sorted); upserts arrive in Go map order, so sort only that small slice
-  // and two-pointer merge into base — O(n + m·log m) with no full-list Map or
-  // re-sort. removed/overridden base items are skipped; an upsert always wins
-  // over a same-key removal in the same batch since it's emitted from `ups`.
-  const ups = upserts.length > 1 ? [...upserts].sort(byNamespaceName) : upserts
-  const removedSet = removed.length > 0 ? new Set(removed) : null
-  const upKeys = ups.length > 0 ? new Set(ups.map(deltaKey)) : null
-  const skip = (it: T): boolean => {
-    const k = deltaKey(it)
-    return (removedSet?.has(k) ?? false) || (upKeys?.has(k) ?? false)
+  // Only the changes need sorting. Decode removal keys once so comparisons
+  // never build or hash a namespace/name string for every row in the list.
+  const changes: { key: Identified; item?: T }[] = upserts.map((item) => ({ key: item, item }))
+  for (const key of removed) {
+    const slash = key.indexOf('/')
+    if (slash < 0) continue
+    changes.push({ key: { namespace: key.slice(0, slash), name: key.slice(slash + 1) } })
   }
-  const out: T[] = []
+  changes.sort((a, b) => byNamespaceName(a.key, b.key))
+
+  // Only consume matches from base. A removal can never erase an upsert
+  // from the same batch, and missing removals can reuse the original array.
+  let out: T[] | undefined
   let i = 0
-  let j = 0
-  while (i < base.length && j < ups.length) {
-    if (skip(base[i])) {
+  for (const { key, item } of changes) {
+    while (i < base.length && byNamespaceName(base[i], key) < 0) {
+      out?.push(base[i])
       i++
-      continue
     }
-    if (byNamespaceName(base[i], ups[j]) <= 0) {
-      out.push(base[i])
-      i++
-    } else {
-      out.push(ups[j])
-      j++
-    }
+    const start = i
+    while (i < base.length && byNamespaceName(base[i], key) === 0) i++
+    if (!item && i === start) continue
+    out ??= base.slice(0, start)
+    if (item) out.push(item)
   }
-  for (; i < base.length; i++) {
-    if (!skip(base[i])) out.push(base[i])
-  }
-  for (; j < ups.length; j++) out.push(ups[j])
+  if (!out) return base as T[]
+  for (; i < base.length; i++) out.push(base[i])
   return out
 }

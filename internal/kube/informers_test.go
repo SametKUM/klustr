@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -496,6 +497,38 @@ func TestControllerOwnerRef(t *testing.T) {
 	got := controllerOwnerRef(refs)
 	if got == nil || got.Kind != "Deployment" || got.Name != "web" {
 		t.Errorf("got %+v, want Deployment/web", got)
+	}
+}
+
+func TestPodProjectionMatchesStatusesByName(t *testing.T) {
+	p := makePod(0)
+	p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "pending"})
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "sidecar", RestartCount: 2, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}},
+		{Name: "app", Ready: true, RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	p.Status.InitContainerStatuses[0].RestartCount = 4
+	before := p.DeepCopy()
+	got := podInfoFrom(p)
+	if got.Ready != "1/3" || got.Restarts != 7 || !got.HasPorts {
+		t.Errorf("ready=%q restarts=%d ports=%v, want 1/3, 7, true", got.Ready, got.Restarts, got.HasPorts)
+	}
+	want := []PodContainerBrief{
+		{Name: "app", Tone: "ready", State: "Running"},
+		{Name: "sidecar", Tone: "error", State: "ImagePullBackOff"},
+		{Name: "pending", Tone: "warn", State: "Pending"},
+		{Name: "init", Init: true, Tone: "done", State: "Completed"},
+	}
+	if !reflect.DeepEqual(got.Containers, want) {
+		t.Errorf("containers = %+v, want %+v", got.Containers, want)
+	}
+	w := &contextWatcher{}
+	details := w.containerDetails(p, p.Spec.Containers, p.Status.ContainerStatuses)
+	if len(details) != 3 || !details[0].Ready || details[1].StateReason != "ImagePullBackOff" || details[2].State != "" {
+		t.Errorf("unexpected details for reordered or missing statuses: %+v", details)
+	}
+	if !reflect.DeepEqual(p, before) {
+		t.Error("projection modified the cached pod")
 	}
 }
 
