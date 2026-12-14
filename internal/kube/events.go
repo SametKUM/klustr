@@ -83,13 +83,12 @@ func (m *ClientManager) ListClusterWarningEvents(ctx context.Context, contextNam
 }
 
 func (m *ClientManager) clusterWarningEvents(ctx context.Context, contextName string, cs kubernetes.Interface, limit int) ([]EventInfo, error) {
-	m.metrics.mu.Lock()
-	if e, ok := m.metrics.warnEvents[contextName]; ok && e.limit == limit && time.Since(e.at) < warningEventsTTL {
-		m.metrics.mu.Unlock()
-		return e.list, nil
-	}
-	m.metrics.mu.Unlock()
+	return readCachedList(ctx, m.metrics, m.metrics.warnEvents, contextName, limit, warningEventsTTL, func() ([]EventInfo, error) {
+		return scanWarningEvents(ctx, cs, limit)
+	})
+}
 
+func scanWarningEvents(ctx context.Context, cs kubernetes.Interface, limit int) ([]EventInfo, error) {
 	// Page through the full warning set before sorting: a server-side Limit
 	// truncates in etcd key order (alphabetical by namespace/name), which on a
 	// busy cluster can drop every recent warning before the recency sort runs.
@@ -124,9 +123,6 @@ func (m *ClientManager) clusterWarningEvents(ctx context.Context, contextName st
 	out := []EventInfo(*h)
 	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
 
-	m.metrics.mu.Lock()
-	m.metrics.warnEvents[contextName] = cachedWarnEvents{at: time.Now(), limit: limit, list: out}
-	m.metrics.mu.Unlock()
 	return out, nil
 }
 

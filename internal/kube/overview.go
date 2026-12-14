@@ -232,14 +232,14 @@ func (m *ClientManager) GetClusterOverview(ctx context.Context, contextName stri
 	list, err := m.clusterPodMetrics(ctx, mc, contextName)
 	if err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsServiceUnavailable(err) {
-			m.metrics.setMetricsUnavailable(contextName)
+			m.metrics.setMetricsAvailable(contextName, mc, false)
 			overview.MetricsError = "metrics.k8s.io API is not available"
 		} else {
 			overview.MetricsError = err.Error()
 		}
 		return overview, nil
 	}
-	m.metrics.clearMetricsUnavailable(contextName)
+	m.metrics.setMetricsAvailable(contextName, mc, true)
 
 	var cpuUsage, memUsage int64
 	for i := range list.Items {
