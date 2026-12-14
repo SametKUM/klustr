@@ -62,23 +62,24 @@ function rowHaystack(row: object): string {
   return h
 }
 
-export function rowMatchesSearch(
-  row: object,
-  terms: SearchTerm[],
-  columnIds: string[],
-  getColumnValue: (row: object, columnId: string) => unknown,
-): boolean {
-  for (const t of terms) {
-    if (t.column !== undefined) {
-      const cols = columnIds.filter((id) => id.startsWith(t.column as string))
-      if (cols.length > 0) {
-        if (!cols.some((id) => searchText(getColumnValue(row, id)).includes(t.text))) return false
-        continue
+// Resolve prefixes once per query and column set. A missing prefix leaves
+// the full token literal, so times and URLs remain searchable.
+export function compileSearch<T extends object>(
+  query: string,
+  columns: ReadonlyMap<string, (row: T) => unknown>,
+): ((row: T) => boolean) | null {
+  const terms = parseSearch(query)
+  if (!terms.length) return null
+  const tests = terms.map(({ column, text, raw }) => {
+    if (column) {
+      const getters = Array.from(columns)
+        .filter(([id]) => id.startsWith(column))
+        .map(([, get]) => get)
+      if (getters.length) {
+        return (row: T) => getters.some((get) => searchText(get(row)).includes(text))
       }
-      // No column with that prefix: the colon is part of the value
-      // (10:30, http://…) — fall through to a literal whole-row match.
     }
-    if (!rowHaystack(row).includes(t.raw)) return false
-  }
-  return true
+    return (row: T) => rowHaystack(row).includes(raw)
+  })
+  return (row) => tests.every((match) => match(row))
 }

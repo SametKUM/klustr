@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseSearch, rowMatchesSearch, searchText } from './rowSearch'
+import { compileSearch, parseSearch, searchText } from './rowSearch'
 
 const route = {
   namespace: 'staging',
@@ -11,10 +11,10 @@ const route = {
 }
 
 const columnIds = ['namespace', 'name', 'hostnames', 'parents', 'rules', 'accepted']
-const getColumnValue = (row: object, id: string) => (row as Record<string, unknown>)[id]
+const columns = new Map(columnIds.map((id) => [id, (row: object) => (row as Record<string, unknown>)[id]]))
 
 function matches(row: object, query: string): boolean {
-  return rowMatchesSearch(row, parseSearch(query), columnIds, getColumnValue)
+  return compileSearch(query, columns)?.(row) ?? true
 }
 
 describe('parseSearch', () => {
@@ -52,7 +52,15 @@ describe('searchText', () => {
   })
 })
 
-describe('rowMatchesSearch', () => {
+describe('compileSearch', () => {
+  it('skips filtering for an empty query and reuses scoped matches across rows', () => {
+    expect(compileSearch('   ', columns)).toBeNull()
+    const match = compileSearch('na:staging host:gateway', columns)
+    expect(match?.(route)).toBe(true)
+    expect(match?.({ ...route, namespace: 'prod' })).toBe(false)
+    expect(match?.({ ...route, hostnames: [] })).toBe(false)
+  })
+
   it('matches inside array values', () => {
     expect(matches(route, 'drivergateway.staging')).toBe(true)
   })

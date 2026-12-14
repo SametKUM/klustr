@@ -63,7 +63,7 @@ import {
 } from './BulkActionDialogs'
 import { isRestartable } from './workloadCapabilities'
 import { applyHeaderFilters, headerFilterOptions } from './headerFilter'
-import { parseSearch, rowMatchesSearch } from './rowSearch'
+import { compileSearch } from './rowSearch'
 import { KLUSTR_CTX, resolveResourceContexts, type Tagged } from './resourceContext'
 import { resourcePageCount } from './pagination'
 import { compactColumnIds } from './detailLayout'
@@ -722,14 +722,14 @@ export function ResourceTable<T>({
     }
     return m
   }, [headerFilters, columnGetters, mergedData, headerFilterValues])
-  const searchedData = useMemo(() => {
-    const terms = parseSearch(appliedFilter)
-    if (terms.length === 0) return filteredData
-    const ids = [...columnGetters.keys()]
-    return filteredData.filter((row) =>
-      rowMatchesSearch(row, terms, ids, (r, id) => columnGetters.get(id)?.(r as Tagged<T>)),
-    )
-  }, [filteredData, appliedFilter, columnGetters])
+  const matchesSearch = useMemo(
+    () => compileSearch(appliedFilter, columnGetters),
+    [appliedFilter, columnGetters],
+  )
+  const searchedData = useMemo(
+    () => matchesSearch ? filteredData.filter(matchesSearch) : filteredData,
+    [filteredData, matchesSearch],
+  )
   const columnOrder = useMemo(() => {
     const saved = prefs?.order ?? []
     if (!isAggregated || saved.includes('klustrContext')) {
@@ -859,13 +859,13 @@ export function ResourceTable<T>({
   const selectableRows = table.getPrePaginationRowModel().rows
   const selectedItems = useMemo(() => {
     const items: BulkItem[] = []
+    if (selectedKeys.size === 0) return items
     for (const r of selectableRows) {
       const tagged = r.original as Tagged<T>
       const ctx = tagged[KLUSTR_CTX]
       const ident = tagged as unknown as RowIdentity
       if (!ident.name) continue
-      const key = identityKey(ctx, ident)
-      if (!selectedKeys.has(key)) continue
+      if (!selectedKeys.has(r.id)) continue
       items.push({
         contextName: ctx,
         kind,
