@@ -1,9 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
   flexRender,
-  getCoreRowModel,
   getPaginationRowModel,
-  getSortedRowModel,
   useReactTable,
   type ColumnDef,
   type ColumnSizingState,
@@ -66,6 +64,7 @@ import { applyHeaderFilters, headerFilterOptions } from './headerFilter'
 import { compileSearch } from './rowSearch'
 import { KLUSTR_CTX, resolveResourceContexts, type Tagged } from './resourceContext'
 import { resourcePageCount } from './pagination'
+import { resourceRows, sortedResourceRows } from './resourceRows'
 import { compactColumnIds } from './detailLayout'
 import { useElementWidth } from './useElementWidth'
 import { HELD_KEY_SETTLE_MS, ResourceNavigationContext, type ResourceNavigation } from './resourceNavigation'
@@ -758,6 +757,7 @@ export function ResourceTable<T>({
   // single page holds everything.
   const effectivePageSize = pageSize === 0 ? Math.max(1, searchedData.length) : pageSize
   const pageCount = resourcePageCount(searchedData.length, effectivePageSize)
+  const pagination = useMemo(() => ({ pageIndex, pageSize: effectivePageSize }), [pageIndex, effectivePageSize])
   const table = useReactTable({
     data: searchedData,
     columns: tableColumns,
@@ -766,7 +766,7 @@ export function ResourceTable<T>({
       columnOrder,
       columnVisibility,
       columnSizing: liveSizing,
-      pagination: { pageIndex, pageSize: effectivePageSize },
+      pagination,
     },
     // Live informer updates flow in constantly; the default auto-reset would
     // bounce the user back to page 1 on every delta. We reset deliberately
@@ -807,8 +807,8 @@ export function ResourceTable<T>({
       const ident = row as unknown as RowIdentity
       return ident.name ? identityKey(row[KLUSTR_CTX], ident) : `#${index}`
     },
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
+    getCoreRowModel: resourceRows,
+    getSortedRowModel: sortedResourceRows,
     getPaginationRowModel: getPaginationRowModel(),
   })
 

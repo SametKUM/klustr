@@ -29,12 +29,13 @@ What each one isolates:
 | `BenchmarkMarshalPodDelta` | JSON serialization of 25 upserts and 3 removals |
 | `BenchmarkWorkloadsOverview` | Health counts across all eight kinds with only the pod cache populated |
 
-Run the frontend merge benchmark before and after the change with the same
-Node version. It measures applying a batch to 5,000 sorted rows, excluding
-bridge latency and rendering.
+Run the frontend benchmarks with the same Node version. `applyDelta` isolates
+the merge. `resourceRows` compares TanStack's default row models against
+ResourceTable for 25 updates in 5,000 rows, sorted by name with 100 rows per
+page. Both exclude bridge latency and rendering.
 
 ```bash
-cd frontend && npm exec -- vitest bench --run --reporter=verbose src/lib/applyDelta.bench.ts
+cd frontend && npm exec -- vitest bench --run --reporter=verbose src/lib/applyDelta.bench.ts src/features/_shared/resourceRows.bench.ts
 ```
 
 ## 2. Opt-in runtime profiling
