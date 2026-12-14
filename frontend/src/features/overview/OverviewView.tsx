@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, Info, MoreHorizontal } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -22,7 +22,7 @@ import {
   type EventInfo,
   type ServerVersion,
 } from '@/lib/api'
-import { onKubeChange } from '@/lib/events'
+import { watchOverviewChanges } from './watchOverviewChanges'
 import { formatAge } from '@/lib/time'
 import { useNowTick } from '@/lib/nowTick'
 import { useActiveContexts, useIsAggregated, useUIStore } from '@/store/ui'
@@ -65,7 +65,6 @@ export function OverviewView() {
   const activeContexts = useActiveContexts()
   const isAggregated = useIsAggregated()
   const [byContext, setByContext] = useState<Record<string, ClusterState>>({})
-  const debounceRef = useRef<number | null>(null)
   const ctxKey = activeContexts.join('|')
   const aggregatedWarnings = useMemo(
     () =>
@@ -173,19 +172,11 @@ export function OverviewView() {
         })
     }
 
-    const pullAll = () => {
-      for (const ctx of activeContexts) {
+    const refresh = (contexts: string[]) => {
+      for (const ctx of contexts) {
         attempts.set(ctx, 0)
         pullOne(ctx)
       }
-    }
-
-    const scheduleSoon = () => {
-      if (debounceRef.current !== null) return
-      debounceRef.current = window.setTimeout(() => {
-        debounceRef.current = null
-        pullAll()
-      }, 300)
     }
 
     setByContext((prev) => {
@@ -196,24 +187,16 @@ export function OverviewView() {
       return keep
     })
     loadIdentity()
-    pullAll()
-    const id = window.setInterval(pullAll, POLL_INTERVAL_MS)
-    const unsubs = ['Node', 'Pod', 'Namespace'].map((kind) =>
-      onKubeChange(kind, (ctx) => {
-        if (activeContexts.includes(ctx)) scheduleSoon()
-      }),
-    )
+    refresh(activeContexts)
+    const id = window.setInterval(() => refresh(activeContexts), POLL_INTERVAL_MS)
+    const unsubscribe = watchOverviewChanges(['Node', 'Pod', 'Namespace'], activeContexts, refresh)
 
     return () => {
       cancelled = true
       for (const id of retryTimers.values()) window.clearTimeout(id)
       retryTimers.clear()
-      if (debounceRef.current !== null) {
-        window.clearTimeout(debounceRef.current)
-        debounceRef.current = null
-      }
       window.clearInterval(id)
-      unsubs.forEach((u) => u())
+      unsubscribe()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ctxKey])

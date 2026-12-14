@@ -85,6 +85,25 @@ describe('WorkloadsOverviewView', () => {
     expect(container.textContent).toContain('Deployments (0)')
   })
 
+  it('refreshes only changed contexts while retaining the other counts and polling all', async () => {
+    vi.useFakeTimers()
+    mocks.contexts.current = ['ctx-a', 'ctx-b', 'ctx-c']
+    mocks.getWorkloadsOverview.mockResolvedValue(pods(2, 1))
+    await act(async () => root.render(<WorkloadsOverviewView />))
+    mocks.getWorkloadsOverview.mockClear().mockResolvedValue(pods(3, 3))
+    mocks.handlers.get('Pod')?.('ctx-b')
+    mocks.handlers.get('Deployment')?.('ctx-b')
+    mocks.handlers.get('Job')?.('ctx-c')
+    mocks.handlers.get('Pod')?.('inactive')
+    await act(async () => { vi.advanceTimersByTime(300) })
+    expect(mocks.getWorkloadsOverview.mock.calls).toEqual([['ctx-b', ''], ['ctx-c', '']])
+    expect(container.textContent).toContain('7/8')
+    mocks.getWorkloadsOverview.mockClear()
+    await act(async () => { vi.advanceTimersByTime(29_700) })
+    expect(mocks.getWorkloadsOverview).toHaveBeenCalledTimes(3)
+    expect(container.textContent).toContain('9/9')
+  })
+
   it('keeps one count request in flight and pulls once more after a change burst', async () => {
     vi.useFakeTimers()
     const first = deferred<WorkloadHealth[]>()
