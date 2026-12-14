@@ -87,6 +87,47 @@ func TestCachedListCancellation(t *testing.T) {
 	})
 }
 
+func TestCachedListReleasesWaitersAfterPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mc := newMetricsCache()
+		release := make(chan struct{})
+		panicked := make(chan any, 1)
+		go func() {
+			defer func() { panicked <- recover() }()
+			_, _ = readCachedList(t.Context(), mc, mc.warnEvents, "one", 50, warningEventsTTL, func() ([]EventInfo, error) {
+				<-release
+				panic("reader failed")
+			})
+		}()
+		synctest.Wait()
+
+		load := func() ([]EventInfo, error) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			return readCachedList(ctx, mc, mc.warnEvents, "one", 50, warningEventsTTL, func() ([]EventInfo, error) {
+				return []EventInfo{{Name: "fresh"}}, nil
+			})
+		}
+		waiter := make(chan error, 1)
+		go func() {
+			_, err := load()
+			waiter <- err
+		}()
+		synctest.Wait()
+		close(release)
+
+		if got := <-panicked; got != "reader failed" {
+			t.Errorf("reader panic = %v, want original panic", got)
+		}
+		if err := <-waiter; !errors.Is(err, errListReadAborted) {
+			t.Errorf("waiter got %v, want %v", err, errListReadAborted)
+		}
+		if list, err := load(); err != nil || len(list) != 1 || list[0].Name != "fresh" {
+			t.Fatalf("read after panic: list=%v err=%v", list, err)
+		}
+	})
+}
+
 func TestCachedListIsolatesKeysAndInvalidation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mc := newMetricsCache()

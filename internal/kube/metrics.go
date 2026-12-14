@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -58,6 +59,8 @@ type listRead[T any] struct {
 	err      error
 	canceled bool
 }
+
+var errListReadAborted = errors.New("shared list read aborted")
 
 // metricsCache is the Overview's short-TTL read cache: metrics clients + pod
 // metrics live here, and warning events ride along so they share the same
@@ -225,7 +228,9 @@ func readCachedList[T any](ctx context.Context, mc *metricsCache, entries map[st
 			}
 		}
 
-		call := &listRead[T]{done: make(chan struct{})}
+		// A panic skips the assignment from read. Leave waiters an error
+		// without recovering the panic or caching a zero value as a success.
+		call := &listRead[T]{done: make(chan struct{}), err: errListReadAborted}
 		if entry.pending == nil {
 			entry.pending = make(map[int]*listRead[T])
 		}
@@ -233,20 +238,25 @@ func readCachedList[T any](ctx context.Context, mc *metricsCache, entries map[st
 		entries[name] = entry
 		mc.mu.Unlock()
 
-		call.list, call.err = read()
-		mc.mu.Lock()
-		// Disconnect or credential refresh can retire a cache entry mid-read.
-		// Never overwrite a replacement or retry with a retired client.
-		if current := entries[name]; current.pending[limit] == call {
-			delete(current.pending, limit)
-			call.canceled = call.err != nil && ctx.Err() != nil
-			if call.err == nil {
-				current.at, current.limit, current.list = time.Now(), limit, call.list
-				entries[name] = current
+		defer close(call.done)
+		defer func() {
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			// Disconnect or credential refresh can retire a cache entry mid-read.
+			// Never overwrite a replacement or retry with a retired client.
+			current := entries[name]
+			if current.pending[limit] != call {
+				return
 			}
-		}
-		close(call.done)
-		mc.mu.Unlock()
+			delete(current.pending, limit)
+			if call.err != nil {
+				call.canceled = call.err != errListReadAborted && ctx.Err() != nil
+				return
+			}
+			current.at, current.limit, current.list = time.Now(), limit, call.list
+			entries[name] = current
+		}()
+		call.list, call.err = read()
 		return call.list, call.err
 	}
 }
