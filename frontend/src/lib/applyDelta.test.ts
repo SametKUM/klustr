@@ -45,6 +45,7 @@ describe('applyDeltaToList', () => {
     const prev = [r('ns', 'a')]
     const out = applyDeltaToList(prev, [], ['ns/ghost'])
     expect(out.map((x) => x.name)).toEqual(['a'])
+    expect(out).toBe(prev)
   })
 
   it('an upsert supersedes a remove for the same key in one batch', () => {
@@ -52,6 +53,44 @@ describe('applyDeltaToList', () => {
     const out = applyDeltaToList(prev, [r('ns', 'a', 9)], ['ns/a'])
     expect(out).toHaveLength(1)
     expect(out[0].v).toBe(9)
+  })
+
+  it('merges unordered changes across namespace prefixes and cluster-scoped keys', () => {
+    // A raw key sort would put "a-b/x" before "a/x".
+    const node = { name: 'node' }
+    const keep = r('a', 'z')
+    const tail = r('b', 'x')
+    const prev = Object.freeze([node, r('a', 'x'), keep, r('a-b', 'x'), tail])
+    const added = r('a', 'a')
+    const changed = r('a-b', 'x', 1)
+    const upserts = Object.freeze([changed, added])
+    const removed = Object.freeze(['a-b/x', 'a/x', '/node', 'a/x', 'a/missing'])
+    const out = applyDeltaToList(prev, upserts, removed)
+    expect(out).toEqual([added, keep, changed, tail])
+    expect(out[1]).toBe(keep)
+    expect(out[2]).toBe(changed)
+    expect(out[3]).toBe(tail)
+  })
+
+  it('matches a full rebuild over successive sparse and dense batches', () => {
+    const rows = ['', 'a', 'a-b', 'b'].flatMap((ns) =>
+      ['a', 'aa', 'b', 'c', 'd'].map((name) => r(ns, name)),
+    )
+    let prev: Row[] = []
+    const expected = new Map<string, Row>()
+    for (let step = 0; step < 20; step++) {
+      const upserts = rows
+        .filter((_, i) => (i + step) % (1 + (step % 7)) === 0)
+        .map((item) => ({ ...item, v: step }))
+        .reverse()
+      const removed = rows.filter((_, i) => (i * 3 + step) % 5 === 0).map(deltaKey)
+      for (const key of removed) expected.delete(key)
+      for (const item of upserts) expected.set(deltaKey(item), item)
+      prev = applyDeltaToList(prev, upserts, removed)
+      const ordered = rows.map(deltaKey).filter((key) => expected.has(key))
+      expect(prev.map(deltaKey)).toEqual(ordered)
+      prev.forEach((item, i) => expect(item).toBe(expected.get(ordered[i])))
+    }
   })
 
   it('interleaves new upserts into the sorted base regardless of upsert order', () => {

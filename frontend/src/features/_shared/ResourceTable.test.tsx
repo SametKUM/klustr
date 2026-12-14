@@ -91,7 +91,7 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-describe('ResourceTable load failures', () => {
+describe('ResourceTable', () => {
   let container: HTMLDivElement
   let root: Root
   let change: (ctx: string, delta?: KubeDelta) => void
@@ -124,6 +124,28 @@ describe('ResourceTable load failures', () => {
     if (!(button instanceof HTMLButtonElement)) throw new Error('Retry button not found')
     return button
   }
+
+  it('keeps selections across pages and drops rows removed by a refresh', async () => {
+    mocks.contexts = ['cluster-a']
+    let pods = Array.from({ length: 101 }, (_, i) => ({
+      name: `pod-${String(i).padStart(3, '0')}`, namespace: 'one',
+    }))
+    const click = (label: string) => {
+      const button = container.querySelector<HTMLElement>(`[aria-label="${label}"]`)
+      if (!button) throw new Error(`Missing ${label}`)
+      act(() => button.click())
+    }
+    await act(async () => root.render(<Harness fetch={async () => pods} />))
+    click('Select pod-000')
+    click('Next page')
+    click('Select pod-100')
+    expect(container.textContent).toContain('2 selected')
+    pods = pods.slice(1)
+    await act(async () => change('cluster-a'))
+    expect(container.textContent).toContain('1 selected')
+    click('Select pod-100')
+    expect(container.textContent).not.toContain(' selected')
+  })
 
   it('preserves cached rows and healthy contexts, then retries only the failed context', async () => {
     const load = vi.fn(async (ctx: string) => [{ name: `${ctx}-pod`, namespace: 'default' }])

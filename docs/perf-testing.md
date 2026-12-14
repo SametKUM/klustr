@@ -5,17 +5,17 @@ change, so performance work stays data-driven.
 
 ## 1. Microbenchmarks (no cluster)
 
-The hot path on every `kube:change` is: walk the informer cache → project each
-object into its lean `Info` struct → sort → (the Wails layer then JSON-serializes
-the slice). The benchmarks in `internal/kube/informers_pods_bench_test.go` cover
-each stage at N = 500 / 1500 / 5000.
+Initial loads and resyncs walk the informer cache, project rows, sort them and
+serialize the list for Wails. Incremental updates send only changed rows and
+removed keys. Workloads Overview counts health directly from the caches.
+The Go benchmarks use 500, 1,500 and 5,000 pods for the full-list and overview
+measurements.
 
 ```bash
-go test ./internal/kube -run='^$' -bench='BenchmarkPods|BenchmarkPodInfo|BenchmarkMarshal' -benchmem -count=10 > before.txt
+go test ./internal/kube -run='^$' -bench='BenchmarkPods|BenchmarkPodInfo|BenchmarkMarshal|BenchmarkWorkloadsOverview' -benchmem -count=10 > before.txt
 # make the change, then:
-go test ./internal/kube -run='^$' -bench='BenchmarkPods|BenchmarkPodInfo|BenchmarkMarshal' -benchmem -count=10 > after.txt
-go install golang.org/x/perf/cmd/benchstat@latest
-benchstat before.txt after.txt   # paste the delta table into the PR / commit body
+go test ./internal/kube -run='^$' -bench='BenchmarkPods|BenchmarkPodInfo|BenchmarkMarshal|BenchmarkWorkloadsOverview' -benchmem -count=10 > after.txt
+go run golang.org/x/perf/cmd/benchstat@latest before.txt after.txt
 ```
 
 What each one isolates:
@@ -25,9 +25,18 @@ What each one isolates:
 | `BenchmarkPods` | end-to-end Go cost: lister walk + projection + sort |
 | `BenchmarkPodInfosFrom` | projection + sort only (no lister) |
 | `BenchmarkPodInfoFrom` | per-object projection cost |
-| `BenchmarkMarshalPodInfos` | `encoding/json` of `[]PodInfo` — proxy for the Wails bridge serialization, the number a delta protocol must beat |
+| `BenchmarkMarshalPodInfos` | JSON serialization of the full pod list for Wails |
+| `BenchmarkMarshalPodDelta` | JSON serialization of 25 upserts and 3 removals |
+| `BenchmarkWorkloadsOverview` | Health counts across all eight kinds with only the pod cache populated |
 
-These are deterministic and CI-reproducible; no cluster required.
+Run the frontend benchmarks with the same Node version. `applyDelta` isolates
+the merge. `resourceRows` compares TanStack's default row models against
+ResourceTable for 25 updates in 5,000 rows, sorted by name with 100 rows per
+page. Both exclude bridge latency and rendering.
+
+```bash
+cd frontend && npm exec -- vitest bench --run --reporter=verbose src/lib/applyDelta.bench.ts src/features/_shared/resourceRows.bench.ts
+```
 
 ## 2. Opt-in runtime profiling
 

@@ -3,12 +3,14 @@ package kube
 import (
 	"context"
 	"errors"
-	"strconv"
-	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 )
 
 var errNoWatcher = errors.New("no active watcher for context")
@@ -48,33 +50,6 @@ type WorkloadHealth struct {
 	Neutral int    `json:"neutral"`
 }
 
-type workloadLists struct {
-	pods                   []PodInfo
-	deployments            []DeploymentInfo
-	statefulSets           []StatefulSetInfo
-	daemonSets             []DaemonSetInfo
-	replicaSets            []ReplicaSetInfo
-	replicationControllers []ReplicationControllerInfo
-	jobs                   []JobInfo
-	cronJobs               []CronJobInfo
-}
-
-// WorkloadsOverview counts workload health from the informer caches. The view
-// refreshes on every workload change, and shipping eight full lists across the
-// bridge for a few numbers per kind grows with the cluster.
-func (m *ClientManager) WorkloadsOverview(contextName, namespace string) []WorkloadHealth {
-	return summarizeWorkloads(workloadLists{
-		pods:                   m.Pods(contextName, namespace),
-		deployments:            m.Deployments(contextName, namespace),
-		statefulSets:           m.StatefulSets(contextName, namespace),
-		daemonSets:             m.DaemonSets(contextName, namespace),
-		replicaSets:            m.ReplicaSets(contextName, namespace),
-		replicationControllers: m.ReplicationControllers(contextName, namespace),
-		jobs:                   m.Jobs(contextName, namespace),
-		cronJobs:               m.CronJobs(contextName, namespace),
-	})
-}
-
 type workloadState int
 
 const (
@@ -86,36 +61,39 @@ const (
 	workloadSkipped
 )
 
-func summarizeWorkloads(l workloadLists) []WorkloadHealth {
+// WorkloadsOverview refreshes on every workload change. Count directly in the
+// informer caches so we never project, format or sort rows for the eight cards.
+func (m *ClientManager) WorkloadsOverview(contextName, namespace string) []WorkloadHealth {
+	w, _ := m.watcher(contextName)
+	namespaces := splitNamespaces(namespace)
+	if namespaces == nil {
+		namespaces = []string{namespace}
+	}
 	return []WorkloadHealth{
-		tallyWorkloads("Pod", l.pods, func(p PodInfo) workloadState {
-			// A finished pod reads as "Completed" (terminated-container reason)
-			// far more often than the bare "Succeeded" phase; both mean it did
-			// its job.
-			if p.Status == "Succeeded" || p.Status == "Completed" {
-				return workloadHealthy
-			}
-			if ready, total, ok := readyCounts(p.Ready); ok && p.Status == "Running" && total > 0 && ready == total {
-				return workloadHealthy
-			}
-			return workloadUnhealthy
+		tallyWorkloads(w, namespaces, "Pod", podWorkloadState),
+		tallyWorkloads(w, namespaces, "Deployment", func(d *appsv1.Deployment) workloadState {
+			return replicaState(ptr.Deref(d.Spec.Replicas, 0), d.Status.ReadyReplicas)
 		}),
-		tallyWorkloads("Deployment", l.deployments, func(d DeploymentInfo) workloadState { return readyColumnState(d.Ready) }),
-		tallyWorkloads("StatefulSet", l.statefulSets, func(s StatefulSetInfo) workloadState { return readyColumnState(s.Ready) }),
-		tallyWorkloads("DaemonSet", l.daemonSets, func(d DaemonSetInfo) workloadState { return replicaState(d.Desired, d.Ready) }),
-		// Scaled-down ReplicaSets are kept around for rollback, not broken.
-		tallyWorkloads("ReplicaSet", l.replicaSets, func(r ReplicaSetInfo) workloadState { return replicaState(r.Desired, r.Ready) }),
-		tallyWorkloads("ReplicationController", l.replicationControllers, func(r ReplicationControllerInfo) workloadState {
-			return replicaState(r.Desired, r.Ready)
+		tallyWorkloads(w, namespaces, "StatefulSet", func(s *appsv1.StatefulSet) workloadState {
+			return replicaState(ptr.Deref(s.Spec.Replicas, 0), s.Status.ReadyReplicas)
 		}),
-		tallyWorkloads("Job", l.jobs, func(j JobInfo) workloadState {
-			if j.Status == "Failed" {
+		tallyWorkloads(w, namespaces, "DaemonSet", func(d *appsv1.DaemonSet) workloadState {
+			return replicaState(d.Status.DesiredNumberScheduled, d.Status.NumberReady)
+		}),
+		tallyWorkloads(w, namespaces, "ReplicaSet", func(r *appsv1.ReplicaSet) workloadState {
+			return replicaState(ptr.Deref(r.Spec.Replicas, 0), r.Status.ReadyReplicas)
+		}),
+		tallyWorkloads(w, namespaces, "ReplicationController", func(r *corev1.ReplicationController) workloadState {
+			return replicaState(ptr.Deref(r.Spec.Replicas, 0), r.Status.ReadyReplicas)
+		}),
+		tallyWorkloads(w, namespaces, "Job", func(j *batchv1.Job) workloadState {
+			if jobStatus(j) == "Failed" {
 				return workloadUnhealthy
 			}
 			return workloadHealthy
 		}),
-		tallyWorkloads("CronJob", l.cronJobs, func(c CronJobInfo) workloadState {
-			if c.Suspend {
+		tallyWorkloads(w, namespaces, "CronJob", func(c *batchv1.CronJob) workloadState {
+			if ptr.Deref(c.Spec.Suspend, false) {
 				return workloadNeutral
 			}
 			return workloadHealthy
@@ -123,33 +101,47 @@ func summarizeWorkloads(l workloadLists) []WorkloadHealth {
 	}
 }
 
-func tallyWorkloads[T any](kind string, items []T, classify func(T) workloadState) WorkloadHealth {
+func tallyWorkloads[T any](w *contextWatcher, namespaces []string, kind string, classify func(T) workloadState) WorkloadHealth {
 	h := WorkloadHealth{Kind: kind}
-	for _, item := range items {
-		switch classify(item) {
-		case workloadSkipped:
-			continue
-		case workloadHealthy:
-			h.Healthy++
-		case workloadNeutral:
-			h.Neutral++
+	if w == nil {
+		return h
+	}
+	f := w.factoryFor(kind)
+	if f == nil {
+		return h
+	}
+	// ListAllByNamespace uses the same index and all-namespaces fallback as
+	// the generated listers, without collecting a second slice of objects.
+	indexer := w.bindings[kind].pick(f).GetIndexer()
+	for _, ns := range namespaces {
+		before := h
+		err := cache.ListAllByNamespace(indexer, ns, labels.Everything(), func(obj any) {
+			switch classify(obj.(T)) {
+			case workloadSkipped:
+				return
+			case workloadHealthy:
+				h.Healthy++
+			case workloadNeutral:
+				h.Neutral++
+			}
+			h.Total++
+		})
+		if err != nil {
+			h = before
 		}
-		h.Total++
 	}
 	return h
 }
 
-// readyColumnState classifies a "ready/desired" column, as Deployments and
-// StatefulSets report it.
-func readyColumnState(column string) workloadState {
-	ready, total, ok := readyCounts(column)
-	switch {
-	case !ok:
-		return workloadUnhealthy
-	case total == 0:
-		return workloadSkipped
-	case ready == total:
+func podWorkloadState(p *corev1.Pod) workloadState {
+	switch derivePodStatus(p) {
+	case "Succeeded", "Completed":
 		return workloadHealthy
+	case "Running":
+		ready, _ := podContainerCounts(p)
+		if ready > 0 && ready == len(p.Spec.Containers) {
+			return workloadHealthy
+		}
 	}
 	return workloadUnhealthy
 }
@@ -162,22 +154,6 @@ func replicaState(desired, ready int32) workloadState {
 		return workloadHealthy
 	}
 	return workloadUnhealthy
-}
-
-func readyCounts(column string) (ready, total int, ok bool) {
-	r, t, found := strings.Cut(column, "/")
-	if !found {
-		return 0, 0, false
-	}
-	ready, err := strconv.Atoi(r)
-	if err != nil {
-		return 0, 0, false
-	}
-	total, err = strconv.Atoi(t)
-	if err != nil {
-		return 0, 0, false
-	}
-	return ready, total, true
 }
 
 func (m *ClientManager) GetClusterOverview(ctx context.Context, contextName string) (*ClusterOverview, error) {
@@ -256,14 +232,14 @@ func (m *ClientManager) GetClusterOverview(ctx context.Context, contextName stri
 	list, err := m.clusterPodMetrics(ctx, mc, contextName)
 	if err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsServiceUnavailable(err) {
-			m.metrics.setMetricsUnavailable(contextName)
+			m.metrics.setMetricsAvailable(contextName, mc, false)
 			overview.MetricsError = "metrics.k8s.io API is not available"
 		} else {
 			overview.MetricsError = err.Error()
 		}
 		return overview, nil
 	}
-	m.metrics.clearMetricsUnavailable(contextName)
+	m.metrics.setMetricsAvailable(contextName, mc, true)
 
 	var cpuUsage, memUsage int64
 	for i := range list.Items {

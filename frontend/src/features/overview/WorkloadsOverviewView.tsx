@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, type EventInfo, type WorkloadHealth } from '@/lib/api'
 import { Copyable } from '@/features/_shared/Copyable'
 import { selectsTextWithin } from '@/features/_shared/textSelection'
-import { onKubeChange } from '@/lib/events'
+import { watchOverviewChanges } from './watchOverviewChanges'
 import { formatAge } from '@/lib/time'
 import { useNowTick } from '@/lib/nowTick'
 import { namespaceQuery } from '@/lib/namespaceFilter'
@@ -40,91 +40,12 @@ export function WorkloadsOverviewView() {
     [selectedNamespaces],
   )
   const multi = selectedNamespaces.length > 1
-  const ctxKey = activeContexts.join('|')
 
   const [counts, setCounts] = useState<Record<string, WorkloadCounts>>({})
   const [events, setEvents] = useState<TaggedEvent[]>([])
   const [error, setError] = useState<string | null>(null)
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null)
   const [query, setQuery] = useState('')
-  const debounceRef = useRef<number | null>(null)
-  const epochRef = useRef(0)
-  const countsInFlightRef = useRef(false)
-  const countsDirtyRef = useRef(false)
-
-  const filterByNs = useCallback(
-    <T extends { namespace: string }>(list: T[]): T[] =>
-      multi ? list.filter((r) => matches(r.namespace)) : list,
-    [multi, matches],
-  )
-
-  // Workload counts are summed from the informer caches on the Go side, so they
-  // refresh on every debounced kube:change burst. One request runs at a time: a
-  // burst during a slow round trip marks the counts dirty and the request pulls
-  // once more when it lands, so responses can't arrive out of order or pile up.
-  // Events are a real apiserver List (there is no Events informer), so they're
-  // pulled separately on the slow poll only — otherwise pod churn would hammer
-  // the Events endpoint every ~300ms.
-  const pullCounts = useCallback(() => {
-    if (activeContexts.length === 0) return
-    if (countsInFlightRef.current) {
-      countsDirtyRef.current = true
-      return
-    }
-    const epoch = epochRef.current
-    const run = () => {
-      countsInFlightRef.current = true
-      countsDirtyRef.current = false
-      const fetches = activeContexts.map((ctx) =>
-        api
-          .getWorkloadsOverview(ctx, apiNamespace)
-          .then((health) => ({ health: health ?? [], err: null as string | null }))
-          .catch((err: unknown) => ({ health: [] as WorkloadHealth[], err: String(err) })),
-      )
-      void Promise.all(fetches)
-        .then((results) => {
-          if (epoch !== epochRef.current) return
-          setCounts(sumWorkloadHealth(results.map((r) => r.health)))
-          setError(results.find((r) => r.err && !r.err.includes('no active watcher'))?.err ?? null)
-          setLastUpdatedAt(Date.now())
-        })
-        .finally(() => {
-          // After a context or namespace change the next setup owns the flags.
-          if (epoch !== epochRef.current) return
-          countsInFlightRef.current = false
-          if (countsDirtyRef.current) run()
-        })
-    }
-    run()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctxKey, apiNamespace])
-
-  const pullEvents = useCallback(() => {
-    if (activeContexts.length === 0) return
-    const epoch = epochRef.current
-    const fetches = activeContexts.map((ctx) =>
-      api
-        .listEvents(ctx, apiNamespace, '', '')
-        .then((e) => ({ ctx, e: e ?? [] }))
-        .catch(() => ({ ctx, e: [] as EventInfo[] })),
-    )
-    Promise.all(fetches)
-      .then((results) => {
-        if (epoch !== epochRef.current) return
-        const mergedEvents: TaggedEvent[] = []
-        for (const r of results) {
-          for (const ev of filterByNs(r.e)) {
-            mergedEvents.push(Object.assign(ev, { contextName: r.ctx }) as TaggedEvent)
-          }
-        }
-        mergedEvents.sort((a, b) => (b.lastSeen ?? '').localeCompare(a.lastSeen ?? ''))
-        setEvents(mergedEvents.slice(0, EVENTS_LIMIT))
-      })
-      .catch(() => {
-        /* per-context errors handled above */
-      })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctxKey, apiNamespace, filterByNs])
 
   useEffect(() => {
     if (activeContexts.length === 0) {
@@ -133,51 +54,65 @@ export function WorkloadsOverviewView() {
       setEvents([])
       return
     }
-    pullCounts()
-    pullEvents()
 
-    const scheduleSoon = () => {
-      if (debounceRef.current !== null) return
-      debounceRef.current = window.setTimeout(() => {
-        debounceRef.current = null
-        pullCounts()
-      }, 300)
-    }
+    let cancelled = false
+    const results = new Map<string, { health: WorkloadHealth[]; err: string | null }>()
+    const pending = new Set<string>()
+    let loading = false
 
-    const id = window.setInterval(() => {
-      pullCounts()
-      pullEvents()
-    }, POLL_INTERVAL_MS)
-    const kinds = [
-      'Pod',
-      'Deployment',
-      'StatefulSet',
-      'DaemonSet',
-      'ReplicaSet',
-      'ReplicationController',
-      'Job',
-      'CronJob',
-    ]
-    const unsubs = kinds.map((kind) =>
-      onKubeChange(kind, (ctx) => {
-        if (activeContexts.includes(ctx)) scheduleSoon()
-      }),
-    )
-    const epochAtSetup = epochRef.current
-
-    return () => {
-      epochRef.current = epochAtSetup + 1
-      countsInFlightRef.current = false
-      countsDirtyRef.current = false
-      window.clearInterval(id)
-      if (debounceRef.current !== null) {
-        window.clearTimeout(debounceRef.current)
-        debounceRef.current = null
+    // Keep one batch in flight. A trailing batch covers only contexts that
+    // changed during the read and retains the others' counts and errors.
+    const pullCounts = async (contexts: string[]) => {
+      for (const ctx of contexts) pending.add(ctx)
+      if (loading) return
+      loading = true
+      while (pending.size > 0) {
+        const batch = [...pending]
+        pending.clear()
+        await Promise.all(batch.map(async (ctx) => {
+          try {
+            const health = await api.getWorkloadsOverview(ctx, apiNamespace)
+            results.set(ctx, { health: health ?? [], err: null })
+          } catch (err) {
+            results.set(ctx, { health: [], err: String(err) })
+          }
+        }))
+        if (cancelled) return
+        const snapshots = activeContexts.map((ctx) => results.get(ctx)!)
+        setCounts(sumWorkloadHealth(snapshots.map((r) => r.health)))
+        setError(snapshots.find((r) => r.err && !r.err.includes('no active watcher'))?.err ?? null)
+        setLastUpdatedAt(Date.now())
       }
-      unsubs.forEach((u) => u())
+      loading = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctxKey, pullCounts, pullEvents])
+
+    // Events require apiserver reads. Keep them on the slow poll only.
+    const pullEvents = async () => {
+      const lists = await Promise.all(activeContexts.map(async (ctx) => {
+        const events = await api.listEvents(ctx, apiNamespace, '', '').catch(() => [])
+        return (events ?? [])
+          .filter((ev) => !multi || matches(ev.namespace))
+          .map((ev) => ({ ...ev, contextName: ctx }))
+      }))
+      if (cancelled) return
+      const merged = lists.flat()
+      merged.sort((a, b) => (b.lastSeen ?? '').localeCompare(a.lastSeen ?? ''))
+      setEvents(merged.slice(0, EVENTS_LIMIT))
+    }
+
+    const poll = () => {
+      void pullCounts(activeContexts)
+      void pullEvents()
+    }
+    poll()
+    const id = window.setInterval(poll, POLL_INTERVAL_MS)
+    const unsubscribe = watchOverviewChanges(CARDS.map((card) => card.kind), activeContexts, pullCounts)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+      unsubscribe()
+    }
+  }, [activeContexts, apiNamespace, matches, multi])
 
   const cards = useMemo(
     () => CARDS.map((c) => ({ ...c, ...(counts[c.kind] ?? NO_COUNTS) })),

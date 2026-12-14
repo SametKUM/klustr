@@ -13,11 +13,9 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-// These benchmarks measure the hot list path that runs on every kube:change:
-// walk the informer cache -> project each object into a PodInfo -> sort -> (the
-// Wails layer then JSON-serializes the result). BenchmarkMarshalPodInfos is the
-// proxy for that bridge serialization cost — the number a delta protocol must
-// beat, since today the whole list is re-marshalled even when one pod changed.
+// Initial loads and resyncs walk the informer cache, project each object into
+// a PodInfo, sort, then serialize the list. Steady-state deltas project and
+// serialize only the changed rows. The overview needs counts on every change.
 
 var benchPodSizes = []int{500, 1500, 5000}
 
@@ -132,6 +130,22 @@ func BenchmarkPods(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				_ = w.Pods("")
+			}
+		})
+	}
+}
+
+// Isolate the pod contribution to the eight overview cards. Keep the other
+// stores empty and disable lazy starts so no background LIST can change them.
+func BenchmarkWorkloadsOverview(b *testing.B) {
+	for _, n := range benchPodSizes {
+		w := newBenchPodWatcher(b, n)
+		w.started = nil
+		m := &ClientManager{watchers: map[string]*contextWatcher{"bench": w}}
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				m.WorkloadsOverview("bench", "")
 			}
 		})
 	}

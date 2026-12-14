@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -40,18 +41,26 @@ type NodeMetrics struct {
 	MemB  int64  `json:"memB"`
 }
 
-type cachedPodList struct {
-	at   time.Time
-	list *metricsv1beta1.PodMetricsList
+type cachedPodList = cachedList[*metricsv1beta1.PodMetricsList]
+type cachedWarnEvents = cachedList[[]EventInfo]
+
+// Keep just the latest successful snapshot per context. A different warning
+// limit needs its own read, even when the first scan is still running.
+type cachedList[T any] struct {
+	at      time.Time
+	limit   int
+	list    T
+	pending map[int]*listRead[T]
 }
 
-// cachedWarnEvents is the last warning-event scan for a context. limit is kept
-// so a differently-sized request misses instead of serving a truncated list.
-type cachedWarnEvents struct {
-	at    time.Time
-	limit int
-	list  []EventInfo
+type listRead[T any] struct {
+	done     chan struct{}
+	list     T
+	err      error
+	canceled bool
 }
+
+var errListReadAborted = errors.New("shared list read aborted")
 
 // metricsCache is the Overview's short-TTL read cache: metrics clients + pod
 // metrics live here, and warning events ride along so they share the same
@@ -82,16 +91,17 @@ func (mc *metricsCache) metricsUnavailable(contextName string) bool {
 	return ok && time.Now().Before(until)
 }
 
-func (mc *metricsCache) setMetricsUnavailable(contextName string) {
+func (mc *metricsCache) setMetricsAvailable(contextName string, client metricsclient.Interface, available bool) {
 	mc.mu.Lock()
-	mc.unavailableUntil[contextName] = time.Now().Add(metricsUnavailableCooldown)
-	mc.mu.Unlock()
-}
-
-func (mc *metricsCache) clearMetricsUnavailable(contextName string) {
-	mc.mu.Lock()
-	delete(mc.unavailableUntil, contextName)
-	mc.mu.Unlock()
+	defer mc.mu.Unlock()
+	if mc.client[contextName] != client {
+		return // The overview completed after the client was invalidated.
+	}
+	if available {
+		delete(mc.unavailableUntil, contextName)
+	} else {
+		mc.unavailableUntil[contextName] = time.Now().Add(metricsUnavailableCooldown)
+	}
 }
 
 func (m *ClientManager) ListPodMetrics(ctx context.Context, contextName, namespace string) ([]PodMetrics, error) {
@@ -192,24 +202,69 @@ func (mc *metricsCache) invalidate(contextName string) {
 	delete(mc.warnEvents, contextName)
 }
 
-// clusterPodMetrics returns the cluster-wide pod-metrics list, served from a
-// short TTL cache so overlapping Overview / pod-table polls share one List.
-func (m *ClientManager) clusterPodMetrics(ctx context.Context, c metricsclient.Interface, contextName string) (*metricsv1beta1.PodMetricsList, error) {
-	m.metrics.mu.Lock()
-	if e, ok := m.metrics.podList[contextName]; ok && time.Since(e.at) < podMetricsTTL {
-		m.metrics.mu.Unlock()
-		return e.list, nil
-	}
-	m.metrics.mu.Unlock()
+// Share overlapping misses without holding the cache lock across network
+// calls. Waiters can leave independently and retry if the reader was canceled.
+func readCachedList[T any](ctx context.Context, mc *metricsCache, entries map[string]cachedList[T],
+	name string, limit int, ttl time.Duration, read func() (T, error),
+) (T, error) {
+	var zero T
+	for {
+		mc.mu.Lock()
+		entry := entries[name]
+		if entry.limit == limit && !entry.at.IsZero() && time.Since(entry.at) < ttl {
+			mc.mu.Unlock()
+			return entry.list, nil
+		}
+		if call := entry.pending[limit]; call != nil {
+			mc.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			case <-call.done:
+				if call.canceled && ctx.Err() == nil {
+					continue
+				}
+				return call.list, call.err
+			}
+		}
 
-	list, err := c.MetricsV1beta1().PodMetricses("").List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, err
+		// A panic skips the assignment from read. Leave waiters an error
+		// without recovering the panic or caching a zero value as a success.
+		call := &listRead[T]{done: make(chan struct{}), err: errListReadAborted}
+		if entry.pending == nil {
+			entry.pending = make(map[int]*listRead[T])
+		}
+		entry.pending[limit] = call
+		entries[name] = entry
+		mc.mu.Unlock()
+
+		defer close(call.done)
+		defer func() {
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			// Disconnect or credential refresh can retire a cache entry mid-read.
+			// Never overwrite a replacement or retry with a retired client.
+			current := entries[name]
+			if current.pending[limit] != call {
+				return
+			}
+			delete(current.pending, limit)
+			if call.err != nil {
+				call.canceled = call.err != errListReadAborted && ctx.Err() != nil
+				return
+			}
+			current.at, current.limit, current.list = time.Now(), limit, call.list
+			entries[name] = current
+		}()
+		call.list, call.err = read()
+		return call.list, call.err
 	}
-	m.metrics.mu.Lock()
-	m.metrics.podList[contextName] = cachedPodList{at: time.Now(), list: list}
-	m.metrics.mu.Unlock()
-	return list, nil
+}
+
+func (m *ClientManager) clusterPodMetrics(ctx context.Context, c metricsclient.Interface, contextName string) (*metricsv1beta1.PodMetricsList, error) {
+	return readCachedList(ctx, m.metrics, m.metrics.podList, contextName, 0, podMetricsTTL, func() (*metricsv1beta1.PodMetricsList, error) {
+		return c.MetricsV1beta1().PodMetricses("").List(ctx, metav1.ListOptions{})
+	})
 }
 
 func (m *ClientManager) metricsClient(contextName string) (metricsclient.Interface, error) {
