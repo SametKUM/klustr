@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { Network } from 'lucide-react'
 import { toast } from 'sonner'
@@ -13,7 +13,8 @@ import {
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { api, type ContainerPort, type PodDetail } from '@/lib/api'
+import { servicePorts, serviceTarget } from './serviceForward'
+import { api, type ContainerPort } from '@/lib/api'
 import { usePortForwards } from '@/store/portForwards'
 import type { SelectedResource } from '@/store/ui'
 import { BrowserOpenURL } from '@/lib/runtime'
@@ -47,34 +48,38 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
   const [localPort, setLocalPort] = useState<number>(0)
   const [localPortTouched, setLocalPortTouched] = useState(false)
   const [openInBrowser, setOpenInBrowser] = useState(true)
-  const [detail, setDetail] = useState<PodDetail | null>(null)
+  const { namespace, name } = resource
+  const isService = resource.kind === 'Service'
+  const [suggestions, setSuggestions] = useState<PortOption[]>([])
+  const [loadError, setLoadError] = useState('')
 
   useEffect(() => {
     if (!open || !contextName) return
     let cancelled = false
-    api
-      .getPod(contextName, resource.namespace, resource.name)
-      .then((d) => {
-        if (!cancelled) setDetail(d)
-      })
-      .catch(() => {
-        /* fall back to manual entry */
-      })
+    const ports = isService
+      ? servicePorts(contextName, namespace, name).then((list) =>
+          list.map((p) => ({
+            name: p.name,
+            protocol: p.protocol,
+            containerPort: p.port,
+            containerName: `→ ${p.targetPort}`,
+          })),
+        )
+      : api.getPod(contextName, namespace, name).then((pod) =>
+          pod?.containers.flatMap((c) =>
+            (c.ports ?? []).map((p) => ({ ...p, containerName: c.name })),
+          ) ?? [],
+        )
+    ports.then((list) => {
+      if (!cancelled) setSuggestions(list)
+    }).catch((err) => {
+      // Pod forwards still allow manual entry if the lookup fails.
+      if (!cancelled && isService) setLoadError(String(err))
+    })
     return () => {
       cancelled = true
     }
-  }, [open, contextName, resource.namespace, resource.name])
-
-  const suggestions = useMemo<PortOption[]>(() => {
-    if (!detail) return []
-    const all: PortOption[] = []
-    for (const c of detail.containers) {
-      for (const p of c.ports ?? []) {
-        all.push({ ...p, containerName: c.name })
-      }
-    }
-    return all
-  }, [detail])
+  }, [open, contextName, isService, namespace, name])
 
   useEffect(() => {
     if (suggestions.length > 0) {
@@ -93,10 +98,13 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
   const start = useMutation({
     mutationFn: async () => {
       if (!contextName) throw new Error('no context')
-      return api.startPortForward(contextName, resource.namespace, resource.name, localPort, remotePort)
+      const target = isService
+        ? await serviceTarget(contextName, resource.namespace, resource.name, remotePort)
+        : { podName: resource.name, remotePort }
+      return api.startPortForward(contextName, resource.namespace, target.podName, localPort, target.remotePort)
     },
     onSuccess: (info) => {
-      toast.success(`Forwarding localhost:${info.localPort} → ${resource.name}:${info.remotePort}`)
+      toast.success(`Forwarding localhost:${info.localPort} → ${info.podName}:${info.remotePort}`)
       if (openInBrowser) {
         BrowserOpenURL(`http://localhost:${info.localPort}`)
       }
@@ -113,7 +121,8 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
           setLocalPortTouched(false)
           setOpenInBrowser(true)
         } else {
-          setDetail(null)
+          setSuggestions([])
+          setLoadError('')
         }
         onOpenChange(next)
       }}
@@ -124,15 +133,15 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
           <DialogDescription asChild>
             <div className="space-y-2">
               <p>
-                Forward a container port from{' '}
-                <span className="font-mono text-xs">pod/{resource.name}</span> in{' '}
+                Forward a {isService ? 'Service' : 'container'} port from{' '}
+                <span className="font-mono text-xs">{isService ? 'service' : 'pod'}/{resource.name}</span> in{' '}
                 <span className="font-mono text-xs">{resource.namespace}</span> to your machine.
                 A free local port is suggested; set it to{' '}
                 <span className="font-mono text-xs">0</span> to let the OS pick one.
               </p>
-              {start.error && (
+              {(loadError || start.error) && (
                 <p className="rounded border border-destructive/40 bg-destructive/10 p-2 font-mono text-xs text-destructive break-words">
-                  {String(start.error)}
+                  {loadError || String(start.error)}
                 </p>
               )}
             </div>
@@ -141,7 +150,7 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
 
         {suggestions.length > 0 && (
           <div className="space-y-1">
-            <div className="text-xs text-muted-foreground">Container ports</div>
+            <div className="text-xs text-muted-foreground">{isService ? 'Service ports' : 'Container ports'}</div>
             <div className="flex flex-wrap gap-1.5">
               {suggestions.map((p, i) => {
                 const active = remotePort === p.containerPort
@@ -185,7 +194,7 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
           />
         </div>
         <div className="flex items-center gap-3">
-          <label className="w-28 text-sm text-muted-foreground">Remote port</label>
+          <label className="w-28 text-sm text-muted-foreground">{isService ? 'Service port' : 'Remote port'}</label>
           <input
             type="number"
             spellCheck={false}
@@ -209,7 +218,7 @@ export function PortForwardDialog({ contextName, resource, open, onOpenChange }:
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={start.isPending}>
             Cancel
           </Button>
-          <Button onClick={() => start.mutate()} disabled={start.isPending}>
+          <Button onClick={() => start.mutate()} disabled={start.isPending || (isService && !suggestions.length)}>
             {start.isPending ? 'Starting…' : 'Start'}
           </Button>
         </DialogFooter>
@@ -235,7 +244,7 @@ export function PortForwardButton({ contextName, resource }: ButtonProps) {
             Forward
           </Button>
         </TooltipTrigger>
-        <TooltipContent>Forward a container port to your machine</TooltipContent>
+        <TooltipContent>Forward a port to your machine</TooltipContent>
       </Tooltip>
       <PortForwardDialog
         contextName={contextName}
