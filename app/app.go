@@ -313,8 +313,12 @@ func (a *App) ApplyResourceYAML(contextName, yamlBody string) error {
 	return a.clients.ApplyResourceYAML(a.ctx, contextName, yamlBody)
 }
 
-func (a *App) DryRunApplyResourceYAML(contextName, yamlBody string) (*kube.MutationDiff, error) {
-	return a.clients.DryRunApplyResourceYAML(a.ctx, contextName, yamlBody)
+func (a *App) SaveResourceYAML(contextName, original, edited string) error {
+	return a.clients.SaveResourceYAML(a.ctx, contextName, original, edited)
+}
+
+func (a *App) DryRunSaveResourceYAML(contextName, original, edited string) (*kube.MutationDiff, error) {
+	return a.clients.DryRunSaveResourceYAML(a.ctx, contextName, original, edited)
 }
 
 func (a *App) DeleteResource(contextName, kind, namespace, name string) error {
