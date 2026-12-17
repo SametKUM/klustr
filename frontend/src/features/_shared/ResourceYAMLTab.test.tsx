@@ -34,8 +34,8 @@ vi.mock('@/lib/api', () => ({
   api: {
     getResourceYAML: mocks.getResourceYAML,
     getCustomResourceYAML: mocks.getCustomResourceYAML,
-    dryRunApplyResourceYAML: vi.fn(),
-    applyResourceYAML: vi.fn(),
+    dryRunSaveResourceYAML: vi.fn(),
+    saveResourceYAML: vi.fn(),
   },
 }))
 

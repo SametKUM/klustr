@@ -122,14 +122,14 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
   const dryRun = useMutation({
     mutationFn: async (): Promise<MutationDiff> => {
       if (!contextName) throw new Error('no context')
-      return api.dryRunApplyResourceYAML(contextName, draft)
+      return api.dryRunSaveResourceYAML(contextName, source, draft)
     },
   })
 
   const apply = useMutation({
     mutationFn: async () => {
       if (!contextName) throw new Error('no context')
-      await api.applyResourceYAML(contextName, draft)
+      await api.saveResourceYAML(contextName, source, draft)
     },
     onSuccess: () => {
       toast.success(`Applied ${kind.toLowerCase()}/${name}`)

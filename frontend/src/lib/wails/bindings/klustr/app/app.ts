@@ -98,8 +98,8 @@ export function DrainNode(contextName: string, nodeName: string, force: boolean)
     return $Call.ByID(1930435061, contextName, nodeName, force);
 }
 
-export function DryRunApplyResourceYAML(contextName: string, yamlBody: string): $CancellablePromise<kube$0.MutationDiff | null> {
-    return $Call.ByID(1994882774, contextName, yamlBody);
+export function DryRunSaveResourceYAML(contextName: string, original: string, edited: string): $CancellablePromise<kube$0.MutationDiff | null> {
+    return $Call.ByID(1739677549, contextName, original, edited);
 }
 
 export function EnsureCustomResourceWatch(contextName: string, group: string, version: string, resource: string): $CancellablePromise<void> {
@@ -1352,6 +1352,10 @@ export function RollbackHelmRelease(contextName: string, $namespace: string, nam
 
 export function RollbackStatefulSet(contextName: string, $namespace: string, name: string, toRevision: number): $CancellablePromise<void> {
     return $Call.ByID(2703191299, contextName, $namespace, name, toRevision);
+}
+
+export function SaveResourceYAML(contextName: string, original: string, edited: string): $CancellablePromise<void> {
+    return $Call.ByID(298047367, contextName, original, edited);
 }
 
 export function SaveTextFile(defaultName: string, content: string): $CancellablePromise<string> {
