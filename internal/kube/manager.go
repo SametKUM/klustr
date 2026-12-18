@@ -346,6 +346,9 @@ func (m *ClientManager) watchLocked(ctx context.Context, contextName string, reu
 	m.mu.Unlock()
 
 	w := newContextWatcher(clients.cs, clients.disco, clients.gw, clients.dyn, clients.meta, defaultNS, func(kind string, delta *KindDelta) {
+		if kind == "Pod" || kind == "Service" {
+			m.pf.refreshServices(contextName, kind, delta)
+		}
 		if cb != nil {
 			cb(ContextChange{Context: contextName, Kind: kind, Delta: delta})
 		}
@@ -371,6 +374,7 @@ func (m *ClientManager) watchLocked(ctx context.Context, contextName string, reu
 	m.mu.Unlock()
 	if existing != nil {
 		existing.stop()
+		m.pf.refreshServices(contextName, "", nil)
 	}
 
 	// A token-cold first connect can mis-probe access: minting the exec token

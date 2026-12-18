@@ -609,12 +609,6 @@ func (w *contextWatcher) PodsForOwner(kind, namespace, name string) ([]PodInfo, 
 	switch kind {
 	case "Node":
 		return w.PodsOnNode(name), nil
-	case "Service":
-		service, err := w.Service(namespace, name)
-		if err != nil {
-			return nil, err
-		}
-		return w.PodsForSelector(namespace, &metav1.LabelSelector{MatchLabels: service.Selector}), nil
 	case "Deployment":
 		f := w.factoryFor("Deployment")
 		if f == nil {

@@ -382,6 +382,21 @@ func (a *App) StartPortForward(contextName, namespace, podName string, localPort
 	return a.clients.StartPortForward(contextName, namespace, podName, uint16(localPort), uint16(remotePort))
 }
 
+func (a *App) GetServiceForwardPorts(contextName, namespace, name string) ([]kube.ServiceForwardPort, error) {
+	return a.clients.ServiceForwardPorts(contextName, namespace, name)
+}
+
+func (a *App) StartServicePortForward(contextName, namespace, name string, localPort, servicePort int, mode, protocol string) (kube.PortForwardInfo, error) {
+	if localPort < 0 || localPort > 65535 || servicePort < 1 || servicePort > 65535 {
+		return kube.PortForwardInfo{}, fmt.Errorf("invalid local or Service port")
+	}
+	return a.clients.StartServicePortForward(contextName, namespace, name, uint16(localPort), uint16(servicePort), mode, protocol)
+}
+
+func (a *App) NextPortForwardPod(id string) error {
+	return a.clients.NextPortForwardPod(id)
+}
+
 func (a *App) StopPortForward(id string) {
 	a.clients.StopPortForward(id)
 }

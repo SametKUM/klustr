@@ -2,7 +2,9 @@ import { useMutation } from '@tanstack/react-query'
 import { ExternalLink, Network, Unplug, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { api } from '@/lib/api'
+import { toast } from 'sonner'
+import { api, type PortForwardInfo } from '@/lib/api'
+import { forwardURL, routes } from './serviceForward'
 import { BrowserOpenURL } from '@/lib/runtime'
 import { usePortForwards } from '@/store/portForwards'
 
@@ -20,7 +22,7 @@ export function PortForwardIndicator() {
   })
 
   const active = list.length > 0
-  const hasError = list.some((pf) => pf.status === 'error')
+  const hasError = list.some((pf) => pf.status !== 'ready')
   const busy = stop.isPending || stopAll.isPending
 
   return (
@@ -37,7 +39,7 @@ export function PortForwardIndicator() {
           </span>
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-96 p-0">
+      <PopoverContent align="end" className="w-[26rem] max-w-[95vw] p-0">
         <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
           <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
             Active port-forwards
@@ -62,28 +64,8 @@ export function PortForwardIndicator() {
         )}
         <ul className="max-h-80 overflow-auto">
           {list.map((pf) => (
-            <li key={pf.id} className="flex items-center gap-2 border-b border-border px-3 py-2 text-xs last:border-b-0">
-              <button
-                type="button"
-                onClick={() => BrowserOpenURL(`http://localhost:${pf.localPort}`)}
-                title={`Open http://localhost:${pf.localPort} in browser`}
-                className="group flex min-w-0 flex-1 flex-col items-start gap-0.5 text-left hover:text-primary"
-              >
-                <span className="flex w-full min-w-0 items-center gap-1 font-mono">
-                  <span className="min-w-0 flex-1 truncate">
-                    localhost:{pf.localPort} → {pf.podName}:{pf.remotePort}
-                  </span>
-                  <ExternalLink className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
-                </span>
-                <span className="max-w-full truncate text-[10px] text-muted-foreground">
-                  {pf.namespace} · {pf.context}
-                </span>
-                {pf.status === 'error' && (
-                  <span className="max-w-full truncate text-[10px] text-destructive" title={pf.error}>
-                    {pf.error}
-                  </span>
-                )}
-              </button>
+            <li key={pf.id} className="flex items-start gap-2 border-b border-border px-3 py-2 text-xs last:border-b-0">
+              <ForwardDetails info={pf} />
               <Button
                 size="icon-xs"
                 variant="ghost"
@@ -99,5 +81,60 @@ export function PortForwardIndicator() {
         </ul>
       </PopoverContent>
     </Popover>
+  )
+}
+
+function ForwardDetails({ info }: { info: PortForwardInfo }) {
+  const url = forwardURL(info)
+  const service = info.serviceName
+  const unit = info.mode === 'page' ? 'load' : 'connection'
+  const target = service ? 'service/' + service : info.podName
+  const label = `localhost:${info.localPort} → ${target}:${info.remotePort}`
+  const next = useMutation({
+    mutationFn: () => api.nextPortForwardPod(info.id),
+    onError: (error) => toast.error(String(error)),
+  })
+  return (
+    <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+      {url && (info.status === 'ready' || info.status === 'degraded') ? (
+        <button type="button" onClick={() => BrowserOpenURL(url)} title={`Open ${url}`}
+          className="group flex max-w-full items-center gap-1 font-mono hover:text-primary">
+          <span className="truncate">{label}</span>
+          <ExternalLink className="size-3 shrink-0" />
+        </button>
+      ) : <span className="max-w-full truncate font-mono" title={label}>{label}</span>}
+      <span className="max-w-full truncate text-muted-foreground">{info.namespace} · {info.context}</span>
+      {service && info.status !== 'error' && <>
+        <span className="text-muted-foreground">{routes.find((route) => route.id === info.mode)?.name} · {info.protocol.toUpperCase()} · {info.readyPods} ready</span>
+        <div className="flex w-full items-center justify-between gap-2">
+          <span className="truncate font-mono" title={info.podName}>
+            {info.status === 'waiting' ? 'Waiting for a Pod' : `${info.podName}:${info.targetPort}`}
+          </span>
+          <Button size="xs" variant="outline" disabled={!info.nextPod || next.isPending}
+            title={info.nextPod ? 'Close current connections and switch to ' + info.nextPod : 'No other ready Pod'}
+            onClick={() => next.mutate()}>
+            Next Pod
+          </Button>
+        </div>
+        {info.targets.length > 0 && (
+          <details className="w-full text-xs">
+            <summary className="cursor-pointer truncate text-muted-foreground" title={info.nextPod}>
+              {info.nextPod ? `Next · ${info.nextPod}` : 'Target Pod'} · Show counts
+            </summary>
+            <ul className="my-1 max-h-40 overflow-y-auto rounded-md border border-border px-2">
+              {info.targets.map((pod) => (
+                <li className="flex items-center gap-2 py-1" key={pod.name}>
+                  <span className="min-w-0 flex-1 truncate font-mono" title={pod.name}>{pod.name}:{pod.port}</span>
+                  {pod.error ? <span className="text-destructive">{pod.error}</span>
+                    : pod.name === info.podName && info.status !== 'waiting' && <span className="text-emerald-600 dark:text-emerald-400">Selected</span>}
+                  <span className="tabular-nums text-muted-foreground">{pod.count} {unit}{pod.count === 1 ? '' : 's'}</span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </>}
+      {info.error && <span role="status" className="max-w-full break-words text-destructive">{info.error}</span>}
+    </div>
   )
 }

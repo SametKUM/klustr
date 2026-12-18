@@ -550,6 +550,10 @@ export function GetServiceCIDR(contextName: string, name: string): $CancellableP
     return $Call.ByID(3240596880, contextName, name);
 }
 
+export function GetServiceForwardPorts(contextName: string, $namespace: string, name: string): $CancellablePromise<kube$0.ServiceForwardPort[] | null> {
+    return $Call.ByID(2974902165, contextName, $namespace, name);
+}
+
 export function GetStatefulSet(contextName: string, $namespace: string, name: string): $CancellablePromise<kube$0.StatefulSetDetail | null> {
     return $Call.ByID(3698939717, contextName, $namespace, name);
 }
@@ -1238,6 +1242,10 @@ export function ListVolumeAttachments(name: string): $CancellablePromise<kube$0.
     return $Call.ByID(4037936499, name);
 }
 
+export function NextPortForwardPod(id: string): $CancellablePromise<void> {
+    return $Call.ByID(2119146535, id);
+}
+
 export function OpenInSystemTerminal(contextName: string, appID: string): $CancellablePromise<void> {
     return $Call.ByID(2528413627, contextName, appID);
 }
@@ -1417,6 +1425,10 @@ export function StartPodLogs(contextName: string, $namespace: string, podName: s
 
 export function StartPortForward(contextName: string, $namespace: string, podName: string, localPort: number, remotePort: number): $CancellablePromise<kube$0.PortForwardInfo> {
     return $Call.ByID(1627312753, contextName, $namespace, podName, localPort, remotePort);
+}
+
+export function StartServicePortForward(contextName: string, $namespace: string, name: string, localPort: number, servicePort: number, mode: string, protocol: string): $CancellablePromise<kube$0.PortForwardInfo> {
+    return $Call.ByID(416607790, contextName, $namespace, name, localPort, servicePort, mode, protocol);
 }
 
 export function StartTektonPipeline(contextName: string, $namespace: string, pipeline: string, opts: kube$0.TektonStartOptions): $CancellablePromise<string> {
