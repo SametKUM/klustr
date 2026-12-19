@@ -398,11 +398,19 @@ function App() {
   }, [])
 
   useEffect(() => {
+    let request = 0
     const reload = () => {
-      api.listPortForwards().then((list) => setPortForwards(list ?? []))
+      const current = ++request
+      api.listPortForwards().then((list) => {
+        if (current === request) setPortForwards(list ?? [])
+      })
     }
+    const unsubscribe = onPFUpdate(reload)
     reload()
-    return onPFUpdate(reload)
+    return () => {
+      request++
+      unsubscribe()
+    }
   }, [setPortForwards])
 
   useEffect(() => {

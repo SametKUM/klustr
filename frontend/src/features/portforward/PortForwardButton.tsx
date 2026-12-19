@@ -17,22 +17,10 @@ import { api, type ContainerPort, type PodDetail } from '@/lib/api'
 import { usePortForwards } from '@/store/portForwards'
 import type { SelectedResource } from '@/store/ui'
 import { BrowserOpenURL } from '@/lib/runtime'
+import { suggestLocalPort } from './serviceForward'
+import { ServiceForwardDialog } from './ServiceForwardDialog'
 
 type PortOption = ContainerPort & { containerName: string }
-
-function suggestLocalPort(remote: number, used: Set<number>): number {
-  const candidates: number[] = []
-  if (remote >= 1024) candidates.push(remote)
-  candidates.push(remote + 8000)
-  candidates.push(remote + 10000)
-  for (const p of candidates) {
-    if (p >= 1024 && p <= 65535 && !used.has(p)) return p
-  }
-  for (let p = 30000; p < 60000; p++) {
-    if (!used.has(p)) return p
-  }
-  return 0
-}
 
 type DialogProps = {
   contextName: string | null
@@ -41,7 +29,22 @@ type DialogProps = {
   onOpenChange: (open: boolean) => void
 }
 
-export function PortForwardDialog({ contextName, resource, open, onOpenChange }: DialogProps) {
+export function PortForwardDialog(props: DialogProps) {
+  if (props.resource.kind === 'Service') {
+    const { contextName, resource, open, onOpenChange } = props
+    return open ? (
+      <ServiceForwardDialog
+        key={JSON.stringify([contextName, resource.namespace, resource.name])}
+        contextName={contextName}
+        resource={resource}
+        onOpenChange={onOpenChange}
+      />
+    ) : null
+  }
+  return <PodForwardDialog {...props} />
+}
+
+function PodForwardDialog({ contextName, resource, open, onOpenChange }: DialogProps) {
   const activeForwards = usePortForwards((s) => s.list)
   const [remotePort, setRemotePort] = useState<number>(80)
   const [localPort, setLocalPort] = useState<number>(0)
@@ -235,7 +238,7 @@ export function PortForwardButton({ contextName, resource }: ButtonProps) {
             Forward
           </Button>
         </TooltipTrigger>
-        <TooltipContent>Forward a container port to your machine</TooltipContent>
+        <TooltipContent>Forward a port to your machine</TooltipContent>
       </Tooltip>
       <PortForwardDialog
         contextName={contextName}

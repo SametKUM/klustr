@@ -26,21 +26,29 @@ import (
 const pfReadyTimeout = 10 * time.Second
 
 type PortForwardInfo struct {
-	ID         string `json:"id"`
-	Context    string `json:"context"`
-	Namespace  string `json:"namespace"`
-	PodName    string `json:"podName"`
-	LocalPort  uint16 `json:"localPort"`
-	RemotePort uint16 `json:"remotePort"`
-	Status     string `json:"status"`
-	Error      string `json:"error"`
+	ID          string              `json:"id"`
+	Context     string              `json:"context"`
+	Namespace   string              `json:"namespace"`
+	PodName     string              `json:"podName"`
+	LocalPort   uint16              `json:"localPort"`
+	RemotePort  uint16              `json:"remotePort"`
+	Status      string              `json:"status"`
+	Error       string              `json:"error"`
+	ServiceName string              `json:"serviceName"`
+	Mode        string              `json:"mode"`
+	Protocol    string              `json:"protocol"`
+	ReadyPods   int                 `json:"readyPods"`
+	NextPod     string              `json:"nextPod"`
+	TargetPort  uint16              `json:"targetPort"`
+	Targets     []ForwardTargetInfo `json:"targets"`
 }
 
 type pfChangeFunc func()
 
 type pfSession struct {
-	info   PortForwardInfo
-	cancel context.CancelFunc
+	info    PortForwardInfo
+	cancel  context.CancelFunc
+	service *serviceForward
 }
 
 func (s *pfSession) close() {
@@ -92,6 +100,15 @@ func newPortForwarder(
 	localPort, remotePort uint16,
 	readyCh chan struct{},
 ) (portForwarder, error) {
+	dialer, err := newPortForwardDialer(ctx, cs, restCfg, namespace, podName)
+	if err != nil {
+		return nil, err
+	}
+	ports := []string{fmt.Sprintf("%d:%d", localPort, remotePort)}
+	return portforward.NewOnAddressesForStreamingWithContext(ctx, dialer, []string{"localhost"}, ports, readyCh, io.Discard, io.Discard)
+}
+
+func newPortForwardDialer(ctx context.Context, cs *kubernetes.Clientset, restCfg *rest.Config, namespace, podName string) (httpstream.Dialer, error) {
 	transport, upgrader, err := newStreamingSPDYTransport(ctx, restCfg)
 	if err != nil {
 		return nil, err
@@ -114,11 +131,9 @@ func newPortForwarder(
 	if err != nil {
 		return nil, err
 	}
-	dialer := portforward.NewFallbackDialerForStreaming(websocketDialer, spdyDialer, func(err error) bool {
+	return portforward.NewFallbackDialerForStreaming(websocketDialer, spdyDialer, func(err error) bool {
 		return ctx.Err() == nil && shouldFallbackStreaming(err)
-	})
-	ports := []string{fmt.Sprintf("%d:%d", localPort, remotePort)}
-	return portforward.NewOnAddressesForStreamingWithContext(ctx, dialer, []string{"localhost"}, ports, readyCh, io.Discard, io.Discard)
+	}), nil
 }
 
 func newPFWebSocketDialer(ctx context.Context, cfg *rest.Config, endpoint *url.URL) (httpstream.Dialer, error) {
@@ -156,7 +171,7 @@ func (mgr *pfManager) start(
 	ctx, cancel := context.WithCancel(context.Background())
 	id := fmt.Sprintf("pf-%d", atomic.AddUint64(&mgr.counter, 1))
 	sess := &pfSession{
-		info:   PortForwardInfo{ID: id, Context: contextName, Namespace: namespace, PodName: podName, Status: "starting"},
+		info:   PortForwardInfo{ID: id, Context: contextName, Namespace: namespace, PodName: podName, Status: "starting", Targets: []ForwardTargetInfo{}},
 		cancel: cancel,
 	}
 	mgr.mu.Lock()
@@ -169,49 +184,19 @@ func (mgr *pfManager) start(
 		}
 	}()
 
-	readyCh := make(chan struct{})
-	forwarder, err := build(ctx, readyCh)
+	port, resultCh, err := runPortForward(ctx, build)
 	if err != nil {
 		return PortForwardInfo{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return PortForwardInfo{}, err
-	}
-	resultCh := make(chan error, 1)
-
-	go func() {
-		resultCh <- forwarder.ForwardPorts()
-	}()
-
-	select {
-	case <-ctx.Done():
-		return PortForwardInfo{}, ctx.Err()
-	case <-readyCh:
-	case err := <-resultCh:
-		if err == nil {
-			err = errors.New("port-forward terminated before ready")
-		}
-		return PortForwardInfo{}, err
-	case <-time.After(pfReadyTimeout):
-		return PortForwardInfo{}, fmt.Errorf("timed out waiting for port-forward to become ready")
-	}
-
-	actualPorts, err := forwarder.GetPorts()
-	if err != nil || len(actualPorts) == 0 {
-		if err == nil {
-			err = errors.New("no ports reported by forwarder")
-		}
-		return PortForwardInfo{}, err
-	}
-
 	info := PortForwardInfo{
 		ID:         id,
 		Context:    contextName,
 		Namespace:  namespace,
 		PodName:    podName,
-		LocalPort:  actualPorts[0].Local,
-		RemotePort: actualPorts[0].Remote,
+		LocalPort:  port.Local,
+		RemotePort: port.Remote,
 		Status:     "ready",
+		Targets:    []ForwardTargetInfo{},
 	}
 	mgr.mu.Lock()
 	if mgr.sessions[id] != sess {
@@ -247,6 +232,47 @@ func (mgr *pfManager) start(
 	return info, nil
 }
 
+type buildForwarder func(context.Context, chan struct{}) (portForwarder, error)
+
+func runPortForward(ctx context.Context, build buildForwarder) (portforward.ForwardedPort, <-chan error, error) {
+	readyCh := make(chan struct{})
+	forwarder, err := build(ctx, readyCh)
+	if err != nil {
+		return portforward.ForwardedPort{}, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return portforward.ForwardedPort{}, nil, err
+	}
+	resultCh := make(chan error, 1)
+
+	go func() {
+		resultCh <- forwarder.ForwardPorts()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return portforward.ForwardedPort{}, nil, ctx.Err()
+	case <-readyCh:
+	case err := <-resultCh:
+		if err == nil {
+			err = errors.New("port-forward terminated before ready")
+		}
+		return portforward.ForwardedPort{}, nil, err
+	case <-time.After(pfReadyTimeout):
+		return portforward.ForwardedPort{}, nil, fmt.Errorf("timed out waiting for port-forward to become ready")
+	}
+
+	actualPorts, err := forwarder.GetPorts()
+	if err != nil || len(actualPorts) == 0 {
+		if err == nil {
+			err = errors.New("no ports reported by forwarder")
+		}
+		return portforward.ForwardedPort{}, nil, err
+	}
+
+	return actualPorts[0], resultCh, nil
+}
+
 func (mgr *pfManager) stop(id string) {
 	mgr.mu.Lock()
 	sess, ok := mgr.sessions[id]
@@ -273,7 +299,11 @@ func (mgr *pfManager) list() []PortForwardInfo {
 		if s.info.Status == "starting" {
 			continue
 		}
-		out = append(out, s.info)
+		info := s.info
+		if s.service != nil {
+			info = s.service.snapshot(info)
+		}
+		out = append(out, info)
 	}
 	mgr.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
