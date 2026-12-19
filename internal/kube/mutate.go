@@ -248,21 +248,21 @@ func (m *ClientManager) ApplyResourceYAML(ctx context.Context, contextName, yaml
 // object ("" on create); After comes from a server-side dry-run, so
 // defaulting and mutating webhooks are already reflected.
 type MutationDiff struct {
-	Kind            string `json:"kind"`
-	Name            string `json:"name"`
-	Action          string `json:"action"`
-	Before          string `json:"before"`
-	After           string `json:"after"`
-	ResourceVersion string `json:"resourceVersion"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	Action   string `json:"action"`
+	Before   string `json:"before"`
+	After    string `json:"after"`
+	ReviewID string `json:"reviewID"`
 }
 
-// SaveResourceYAML applies the reviewed draft only to the version shown in
-// the preview. An empty version means the user reviewed a creation.
-func (m *ClientManager) SaveResourceYAML(ctx context.Context, contextName, original, edited, reviewedVersion string) error {
+// SaveResourceYAML requires the same object and visible fields as the preview.
+// An empty review ID means the user reviewed a creation.
+func (m *ClientManager) SaveResourceYAML(ctx context.Context, contextName, original, edited, reviewID string) error {
 	if err := m.assertWritable(contextName); err != nil {
 		return err
 	}
-	_, _, err := m.saveResourceYAML(ctx, contextName, original, edited, &reviewedVersion)
+	_, _, err := m.saveResourceYAML(ctx, contextName, original, edited, &reviewID)
 	return err
 }
 
@@ -275,32 +275,32 @@ func (m *ClientManager) DryRunSaveResourceYAML(ctx context.Context, contextName,
 		return nil, err
 	}
 
-	var before, version string
+	var before, reviewID string
 	action := "create"
 	if cur != nil {
 		action = "update"
-		version = cur.GetResourceVersion()
 		if before, err = sanitizedYAML(cur); err != nil {
 			return nil, err
 		}
+		reviewID = yamlReviewID(cur, before)
 	}
 	after, err := sanitizedYAML(predicted)
 	if err != nil {
 		return nil, err
 	}
 	return &MutationDiff{
-		Kind:            predicted.GetKind(),
-		Name:            predicted.GetName(),
-		Action:          action,
-		Before:          before,
-		After:           after,
-		ResourceVersion: version,
+		Kind:     predicted.GetKind(),
+		Name:     predicted.GetName(),
+		Action:   action,
+		Before:   before,
+		After:    after,
+		ReviewID: reviewID,
 	}, nil
 }
 
 // A server-side apply only drops fields klustr solely owns. For edits to the
 // same object, patch just the fields the user changed in the YAML tab.
-func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, original, edited string, reviewedVersion *string) (cur, result *unstructured.Unstructured, err error) {
+func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, original, edited string, reviewID *string) (cur, result *unstructured.Unstructured, err error) {
 	shown, err := decodeResourceYAML(original)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid original YAML: %w", err)
@@ -328,18 +328,14 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 		return nil, nil, err
 	}
 
-	var version string
-	if cur != nil {
-		version = cur.GetResourceVersion()
-		if version == "" {
-			return nil, nil, fmt.Errorf("live resource is missing metadata.resourceVersion")
-		}
+	if cur != nil && cur.GetResourceVersion() == "" {
+		return nil, nil, fmt.Errorf("live resource is missing metadata.resourceVersion")
 	}
 	var dryRun []string
-	if reviewedVersion == nil {
+	if reviewID == nil {
 		dryRun = []string{metav1.DryRunAll}
-	} else if *reviewedVersion != version {
-		return nil, nil, fmt.Errorf("resource changed since preview, review the changes again")
+	} else if err := checkYAMLReview(cur, *reviewID); err != nil {
+		return nil, nil, err
 	}
 
 	if cur == nil {
@@ -349,7 +345,7 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 	}
 	if !sameObject(shown, obj) {
 		// A retargeted draft has no original YAML for this destination.
-		obj.SetResourceVersion(version)
+		obj.SetResourceVersion(cur.GetResourceVersion())
 		data, err := obj.MarshalJSON()
 		if err != nil {
 			return nil, nil, err

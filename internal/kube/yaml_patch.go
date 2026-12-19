@@ -1,7 +1,9 @@
 package kube
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -41,6 +43,29 @@ func validateYAMLDraft(obj *unstructured.Unstructured) error {
 		if found {
 			return fmt.Errorf("remove %s from the draft (hidden in the YAML tab)", strings.Join(path, "."))
 		}
+	}
+	return nil
+}
+
+var errYAMLReviewChanged = errors.New("resource changed since preview, review the changes again")
+
+// Status updates can advance resourceVersion without changing the preview.
+// Include the UID so deletion and recreation cannot pass as a status update.
+func yamlReviewID(obj *unstructured.Unstructured, before string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(obj.GetUID())+"\x00"+before)))
+}
+
+func checkYAMLReview(live *unstructured.Unstructured, reviewed string) error {
+	var current string
+	if live != nil {
+		before, err := sanitizedYAML(live)
+		if err != nil {
+			return err
+		}
+		current = yamlReviewID(live, before)
+	}
+	if current != reviewed {
+		return errYAMLReviewChanged
 	}
 	return nil
 }

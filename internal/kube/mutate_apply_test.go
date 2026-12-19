@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -81,7 +82,8 @@ func TestSaveResourceYAMLCRDValues(t *testing.T) {
 			obj := counter(tc.before)
 			m, dyn := fakeCRDManager(t, crds, obj)
 			ctx := context.Background()
-			if err := m.SaveResourceYAML(ctx, "ctx", shownYAML(t, obj), manifest+tc.after, obj.GetResourceVersion()); err != nil {
+			original := shownYAML(t, obj)
+			if err := m.SaveResourceYAML(ctx, "ctx", original, manifest+tc.after, yamlReviewID(obj, original)); err != nil {
 				t.Fatal(err)
 			}
 			got, err := dyn.Resource(gvr).Get(ctx, "demo", metav1.GetOptions{})
@@ -99,7 +101,8 @@ func TestSaveResourceYAMLCRDValues(t *testing.T) {
 		const edited = manifest + "{offset: 9007199254740993}"
 		obj := counter(map[string]any{"offset": int64(9007199254740992)})
 		m, dyn := fakeCRDManager(t, crds, obj)
-		if err := m.SaveResourceYAML(context.Background(), "ctx", shownYAML(t, obj), edited, obj.GetResourceVersion()); err != nil {
+		original := shownYAML(t, obj)
+		if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(obj, original)); err != nil {
 			t.Fatal(err)
 		}
 		// Check the wire representation before the fake client decodes numbers.
@@ -117,7 +120,7 @@ func TestSaveResourceYAMLEscapesPaths(t *testing.T) {
 	m, dyn := newSaveTestManager(t, obj)
 	original := shownYAML(t, obj)
 	edited := strings.Replace(original, "example.io/key: old", "example.io/key: new", 1)
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err != nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(obj, original)); err != nil {
 		t.Fatal(err)
 	}
 	if got := getTestSecret(t, dyn).GetAnnotations()["example.io/key"]; got != "new" {
@@ -131,7 +134,7 @@ func TestSaveResourceYAMLRemovesDeletedKey(t *testing.T) {
 	original := shownYAML(t, testSecret())
 	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
 
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err != nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(testSecret(), original)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -156,7 +159,7 @@ func TestSaveResourceYAMLKeepsChangesMadeSinceLoad(t *testing.T) {
 	original := shownYAML(t, shown)
 	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
 
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err != nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(live, shownYAML(t, live))); err != nil {
 		t.Fatal(err)
 	}
 
@@ -194,7 +197,7 @@ spec:
 	if err == nil || !strings.Contains(err.Error(), "/spec/template/spec/containers") {
 		t.Fatalf("expected a conflict on containers, got %v", err)
 	}
-	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ResourceVersion); err == nil {
+	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ReviewID); err == nil {
 		t.Fatal("save would overwrite the new sidecar")
 	}
 	for _, action := range dyn.Actions() {
@@ -220,7 +223,7 @@ func TestSaveResourceYAMLRejectsConcurrentMapChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			m, _ := newSaveTestManager(t, live)
-			if err := m.SaveResourceYAML(context.Background(), "ctx", original, tc.edited, "7"); err == nil {
+			if err := m.SaveResourceYAML(context.Background(), "ctx", original, tc.edited, yamlReviewID(live, shownYAML(t, live))); err == nil {
 				t.Fatal("save would overwrite a concurrent change")
 			}
 		})
@@ -236,7 +239,7 @@ func TestSaveResourceYAMLGuardsVersionBetweenGetAndPatch(t *testing.T) {
 		newer.SetResourceVersion("8")
 		return false, nil, dyn.Tracker().Update(action.GetResource(), newer, "apps")
 	})
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err == nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(testSecret(), original)); err == nil {
 		t.Fatal("stale patch succeeded")
 	}
 	if got := getTestSecret(t, dyn); got.GetResourceVersion() != "8" || !reflect.DeepEqual(got.Object["data"], testSecret().Object["data"]) {
@@ -256,8 +259,8 @@ func TestDryRunSaveResourceYAMLShowsRemovedKey(t *testing.T) {
 	if diff.Action != "update" || diff.Kind != "Secret" || diff.Name != "demo" {
 		t.Fatalf("diff = %s %s/%s, want update Secret/demo", diff.Action, diff.Kind, diff.Name)
 	}
-	if diff.ResourceVersion != "7" {
-		t.Fatalf("preview version = %q, want 7", diff.ResourceVersion)
+	if diff.ReviewID == "" || diff.ReviewID != yamlReviewID(testSecret(), diff.Before) {
+		t.Fatal("review ID must identify the original object and visible YAML")
 	}
 	actions := dyn.Actions()
 	opts := actions[len(actions)-1].(clienttesting.PatchActionImpl).GetPatchOptions()
@@ -276,17 +279,25 @@ func TestSaveResourceYAMLRequiresFreshPreview(t *testing.T) {
 	ctx := context.Background()
 	original := shownYAML(t, testSecret())
 	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
+	reviewID := yamlReviewID(testSecret(), original)
+	changed := testSecret()
+	changed.SetResourceVersion("8")
+	changed.SetLabels(map[string]string{"added": "later"})
+	recreated := testSecret()
+	recreated.SetUID("replacement")
+	recreated.SetResourceVersion("9")
 	for _, tc := range []struct {
-		name, reviewedVersion string
-		objects               []runtime.Object
+		name, reviewID string
+		objects        []runtime.Object
 	}{
-		{"updated after review", "6", []runtime.Object{testSecret()}},
-		{"deleted after review", "7", nil},
+		{"updated after review", reviewID, []runtime.Object{changed}},
+		{"recreated after review", reviewID, []runtime.Object{recreated}},
+		{"deleted after review", reviewID, nil},
 		{"created after review", "", []runtime.Object{testSecret()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, dyn := newSaveTestManager(t, tc.objects...)
-			err := m.SaveResourceYAML(ctx, "ctx", original, edited, tc.reviewedVersion)
+			err := m.SaveResourceYAML(ctx, "ctx", original, edited, tc.reviewID)
 			if err == nil || !strings.Contains(err.Error(), "changed since preview") {
 				t.Fatalf("expected stale preview error, got %v", err)
 			}
@@ -294,6 +305,64 @@ func TestSaveResourceYAMLRequiresFreshPreview(t *testing.T) {
 				t.Fatal("a stale preview must only read the target")
 			}
 		})
+	}
+}
+
+func TestSaveResourceYAMLAllowsStatusChangesAfterReview(t *testing.T) {
+	ctx := context.Background()
+	obj := mustUnstructured(t, "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: apps}\nspec: {paused: false}")
+	obj.SetUID("demo-uid")
+	obj.SetResourceVersion("7")
+	original := shownYAML(t, obj)
+	edited := strings.Replace(original, "paused: false", "paused: true", 1)
+	preview, _ := newSaveTestManager(t, obj)
+	diff, err := preview.DryRunSaveResourceYAML(ctx, "ctx", original, edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.SetResourceVersion("8")
+	obj.Object["status"] = map[string]any{"readyReplicas": int64(2)}
+	obj.SetManagedFields([]metav1.ManagedFieldsEntry{{Manager: "controller"}})
+	m, dyn := newSaveTestManager(t, obj)
+	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ReviewID); err != nil {
+		t.Fatal(err)
+	}
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	got, err := dyn.Resource(gvr).Namespace("apps").Get(ctx, "demo", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused, _, _ := unstructured.NestedBool(got.Object, "spec", "paused")
+	if !paused || !reflect.DeepEqual(got.Object["status"], obj.Object["status"]) {
+		t.Fatal("expected the spec edit and the latest controller status")
+	}
+}
+
+func TestSaveResourceYAMLRetargetPinsDestinationVersion(t *testing.T) {
+	original := shownYAML(t, testSecret())
+	edited := strings.Replace(original, "name: demo", "name: copy", 1)
+	target := testSecret()
+	target.SetName("copy")
+	target.SetUID("copy-uid")
+	target.SetResourceVersion("12")
+	m, dyn := newSaveTestManager(t, target)
+	dyn.PrependReactor("patch", "secrets", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patch := action.(clienttesting.PatchAction)
+		var obj unstructured.Unstructured
+		if err := obj.UnmarshalJSON(patch.GetPatch()); err != nil {
+			t.Fatal(err)
+		}
+		if patch.GetPatchType() != types.ApplyPatchType || obj.GetResourceVersion() != "12" {
+			t.Fatal("retargeted apply must use the current destination version")
+		}
+		return true, target, nil
+	})
+	reviewID := yamlReviewID(target, shownYAML(t, target))
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, reviewID); err != nil {
+		t.Fatal(err)
+	}
+	if actions := dyn.Actions(); len(actions) != 2 || actions[1].GetVerb() != "patch" {
+		t.Fatal("expected a patch to the destination")
 	}
 }
 
@@ -306,7 +375,7 @@ func TestSaveResourceYAMLCreateFromDraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if diff.Action != "create" || diff.ResourceVersion != "" || diff.Name != "copy" {
+	if diff.Action != "create" || diff.ReviewID != "" || diff.Name != "copy" {
 		t.Fatal("expected a create preview for copy")
 	}
 	actions := dyn.Actions()
@@ -316,7 +385,7 @@ func TestSaveResourceYAMLCreateFromDraft(t *testing.T) {
 	}
 
 	m, dyn := newSaveTestManager(t, testSecret())
-	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ResourceVersion); err != nil {
+	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ReviewID); err != nil {
 		t.Fatal(err)
 	}
 	actions = dyn.Actions()
@@ -329,7 +398,7 @@ func TestSaveResourceYAMLRefusesReadOnlyContext(t *testing.T) {
 	m, _ := newSaveTestManager(t, testSecret())
 	m.readOnly = map[string]bool{"ctx": true}
 	original := shownYAML(t, testSecret())
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, original, "7"); err != errReadOnly {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, original, ""); err != errReadOnly {
 		t.Fatalf("err = %v, want errReadOnly", err)
 	}
 }

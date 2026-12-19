@@ -130,7 +130,7 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
     mutationFn: async () => {
       if (!contextName) throw new Error('no context')
       if (!dryRun.data) throw new Error('Review the changes before applying')
-      await api.saveResourceYAML(contextName, source, draft, dryRun.data.resourceVersion)
+      await api.saveResourceYAML(contextName, source, draft, dryRun.data.reviewID)
     },
     onSuccess: () => {
       toast.success(`Applied ${kind.toLowerCase()}/${name}`)

@@ -213,12 +213,12 @@ describe('ResourceYAMLTab', () => {
     expect(mocks.setDetailDirty).toHaveBeenLastCalledWith(false)
   })
 
-  it('saves the reviewed draft against the version returned by the dry run', async () => {
+  it('saves the reviewed draft with the review ID returned by the dry run', async () => {
     const original = 'kind: Pod\n'
     const edited = `${original}# edited\n`
     mocks.getResourceYAML.mockResolvedValue(original)
     mocks.dryRunSaveResourceYAML.mockResolvedValue({
-      action: 'update', before: original, after: edited, resourceVersion: '42',
+      action: 'update', before: original, after: edited, reviewID: '42',
     })
     mocks.saveResourceYAML.mockResolvedValue(undefined)
     const queryClient = new QueryClient()
