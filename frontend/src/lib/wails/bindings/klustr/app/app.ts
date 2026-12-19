@@ -1354,8 +1354,8 @@ export function RollbackStatefulSet(contextName: string, $namespace: string, nam
     return $Call.ByID(2703191299, contextName, $namespace, name, toRevision);
 }
 
-export function SaveResourceYAML(contextName: string, original: string, edited: string): $CancellablePromise<void> {
-    return $Call.ByID(298047367, contextName, original, edited);
+export function SaveResourceYAML(contextName: string, original: string, edited: string, reviewedVersion: string): $CancellablePromise<void> {
+    return $Call.ByID(298047367, contextName, original, edited, reviewedVersion);
 }
 
 export function SaveTextFile(defaultName: string, content: string): $CancellablePromise<string> {

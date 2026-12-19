@@ -23,6 +23,8 @@ const mocks = vi.hoisted(() => {
     eventState,
     getResourceYAML: vi.fn(),
     getCustomResourceYAML: vi.fn(),
+    dryRunSaveResourceYAML: vi.fn(),
+    saveResourceYAML: vi.fn(),
     onKubeChange: vi.fn((_kind: string, handler: ChangeHandler) => {
       eventState.handler = handler
       return vi.fn()
@@ -34,8 +36,8 @@ vi.mock('@/lib/api', () => ({
   api: {
     getResourceYAML: mocks.getResourceYAML,
     getCustomResourceYAML: mocks.getCustomResourceYAML,
-    dryRunSaveResourceYAML: vi.fn(),
-    saveResourceYAML: vi.fn(),
+    dryRunSaveResourceYAML: mocks.dryRunSaveResourceYAML,
+    saveResourceYAML: mocks.saveResourceYAML,
   },
 }))
 
@@ -101,6 +103,8 @@ describe('ResourceYAMLTab', () => {
     mocks.eventState.handler = null
     mocks.getResourceYAML.mockReset()
     mocks.getCustomResourceYAML.mockReset()
+    mocks.dryRunSaveResourceYAML.mockReset()
+    mocks.saveResourceYAML.mockReset()
     mocks.onKubeChange.mockClear()
     mocks.setDetailDirty.mockClear()
     mocks.storeState.detailDiscardRequest = 0
@@ -207,6 +211,30 @@ describe('ResourceYAMLTab', () => {
     expect(mocks.setDetailDirty).toHaveBeenLastCalledWith(true)
     await act(async () => button(container, 'Cancel').click())
     expect(mocks.setDetailDirty).toHaveBeenLastCalledWith(false)
+  })
+
+  it('saves the reviewed draft against the version returned by the dry run', async () => {
+    const original = 'kind: Pod\n'
+    const edited = `${original}# edited\n`
+    mocks.getResourceYAML.mockResolvedValue(original)
+    mocks.dryRunSaveResourceYAML.mockResolvedValue({
+      action: 'update', before: original, after: edited, resourceVersion: '42',
+    })
+    mocks.saveResourceYAML.mockResolvedValue(undefined)
+    const queryClient = new QueryClient()
+    await act(async () => root.render(<QueryClientProvider client={queryClient}>
+      <ResourceYAMLTab contextName="test-context" kind="Pod" namespace="default" name="api" />
+    </QueryClientProvider>))
+    await act(async () => button(container, 'Edit').click())
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="editor"]')!.click())
+    await act(async () => {
+      button(container, 'Review & apply').click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(mocks.dryRunSaveResourceYAML).toHaveBeenCalledWith('test-context', original, edited)
+    expect(mocks.saveResourceYAML).not.toHaveBeenCalled()
+    await act(async () => button(document.body, 'Apply').click())
+    expect(mocks.saveResourceYAML).toHaveBeenCalledWith('test-context', original, edited, '42')
   })
 
   it('drops the draft on a confirmed discard even when it stays mounted', async () => {

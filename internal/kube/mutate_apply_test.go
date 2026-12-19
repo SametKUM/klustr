@@ -38,7 +38,7 @@ func TestSaveResourceYAMLCRDValues(t *testing.T) {
 			obj := counter(tc.before)
 			m, dyn := fakeCRDManager(t, crds, obj)
 			ctx := context.Background()
-			if err := m.SaveResourceYAML(ctx, "ctx", shownYAML(t, obj), manifest+tc.after); err != nil {
+			if err := m.SaveResourceYAML(ctx, "ctx", shownYAML(t, obj), manifest+tc.after, obj.GetResourceVersion()); err != nil {
 				t.Fatal(err)
 			}
 			got, err := dyn.Resource(gvr).Get(ctx, "demo", metav1.GetOptions{})
@@ -56,7 +56,7 @@ func TestSaveResourceYAMLCRDValues(t *testing.T) {
 		const edited = manifest + "{offset: 9007199254740993}"
 		obj := counter(map[string]any{"offset": int64(9007199254740992)})
 		m, dyn := fakeCRDManager(t, crds, obj)
-		if err := m.SaveResourceYAML(context.Background(), "ctx", shownYAML(t, obj), edited); err != nil {
+		if err := m.SaveResourceYAML(context.Background(), "ctx", shownYAML(t, obj), edited, obj.GetResourceVersion()); err != nil {
 			t.Fatal(err)
 		}
 		// Check the wire representation before the fake client decodes numbers.
@@ -74,7 +74,7 @@ func TestSaveResourceYAMLEscapesPaths(t *testing.T) {
 	m, dyn := newSaveTestManager(t, obj)
 	original := shownYAML(t, obj)
 	edited := strings.Replace(original, "example.io/key: old", "example.io/key: new", 1)
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err != nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err != nil {
 		t.Fatal(err)
 	}
 	if got := getTestSecret(t, dyn).GetAnnotations()["example.io/key"]; got != "new" {
@@ -88,7 +88,7 @@ func TestSaveResourceYAMLRemovesDeletedKey(t *testing.T) {
 	original := shownYAML(t, testSecret())
 	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
 
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err != nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -113,7 +113,7 @@ func TestSaveResourceYAMLKeepsChangesMadeSinceLoad(t *testing.T) {
 	original := shownYAML(t, shown)
 	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
 
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err != nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -151,7 +151,7 @@ spec:
 	if err == nil || !strings.Contains(err.Error(), "/spec/template/spec/containers") {
 		t.Fatalf("expected a conflict on containers, got %v", err)
 	}
-	if err := m.SaveResourceYAML(ctx, "ctx", original, edited); err == nil {
+	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ResourceVersion); err == nil {
 		t.Fatal("save would overwrite the new sidecar")
 	}
 	for _, action := range dyn.Actions() {
@@ -177,7 +177,7 @@ func TestSaveResourceYAMLRejectsConcurrentMapChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			m, _ := newSaveTestManager(t, live)
-			if err := m.SaveResourceYAML(context.Background(), "ctx", original, tc.edited); err == nil {
+			if err := m.SaveResourceYAML(context.Background(), "ctx", original, tc.edited, "7"); err == nil {
 				t.Fatal("save would overwrite a concurrent change")
 			}
 		})
@@ -193,7 +193,7 @@ func TestSaveResourceYAMLGuardsVersionBetweenGetAndPatch(t *testing.T) {
 		newer.SetResourceVersion("8")
 		return false, nil, dyn.Tracker().Update(action.GetResource(), newer, "apps")
 	})
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err == nil {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, "7"); err == nil {
 		t.Fatal("stale patch succeeded")
 	}
 	if got := getTestSecret(t, dyn); got.GetResourceVersion() != "8" || !reflect.DeepEqual(got.Object["data"], testSecret().Object["data"]) {
@@ -202,7 +202,7 @@ func TestSaveResourceYAMLGuardsVersionBetweenGetAndPatch(t *testing.T) {
 }
 
 func TestDryRunSaveResourceYAMLShowsRemovedKey(t *testing.T) {
-	m, _ := newSaveTestManager(t, testSecret())
+	m, dyn := newSaveTestManager(t, testSecret())
 	original := shownYAML(t, testSecret())
 	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
 
@@ -213,6 +213,14 @@ func TestDryRunSaveResourceYAMLShowsRemovedKey(t *testing.T) {
 	if diff.Action != "update" || diff.Kind != "Secret" || diff.Name != "demo" {
 		t.Fatalf("diff = %s %s/%s, want update Secret/demo", diff.Action, diff.Kind, diff.Name)
 	}
+	if diff.ResourceVersion != "7" {
+		t.Fatalf("preview version = %q, want 7", diff.ResourceVersion)
+	}
+	actions := dyn.Actions()
+	opts := actions[len(actions)-1].(clienttesting.PatchActionImpl).GetPatchOptions()
+	if !reflect.DeepEqual(opts.DryRun, []string{metav1.DryRunAll}) {
+		t.Fatalf("dryRun = %v, want All", opts.DryRun)
+	}
 	if !strings.Contains(diff.Before, "B: Mg==") {
 		t.Fatalf("Before should hold the live key B:\n%s", diff.Before)
 	}
@@ -221,11 +229,64 @@ func TestDryRunSaveResourceYAMLShowsRemovedKey(t *testing.T) {
 	}
 }
 
+func TestSaveResourceYAMLRequiresFreshPreview(t *testing.T) {
+	ctx := context.Background()
+	original := shownYAML(t, testSecret())
+	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
+	for _, tc := range []struct {
+		name, reviewedVersion string
+		objects               []runtime.Object
+	}{
+		{"updated after review", "6", []runtime.Object{testSecret()}},
+		{"deleted after review", "7", nil},
+		{"created after review", "", []runtime.Object{testSecret()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, dyn := newSaveTestManager(t, tc.objects...)
+			err := m.SaveResourceYAML(ctx, "ctx", original, edited, tc.reviewedVersion)
+			if err == nil || !strings.Contains(err.Error(), "changed since preview") {
+				t.Fatalf("expected stale preview error, got %v", err)
+			}
+			if actions := dyn.Actions(); len(actions) != 1 || actions[0].GetVerb() != "get" {
+				t.Fatal("a stale preview must only read the target")
+			}
+		})
+	}
+}
+
+func TestSaveResourceYAMLCreateFromDraft(t *testing.T) {
+	ctx := context.Background()
+	original := shownYAML(t, testSecret())
+	edited := strings.Replace(original, "name: demo", "name: copy", 1)
+	preview, dyn := newSaveTestManager(t, testSecret())
+	diff, err := preview.DryRunSaveResourceYAML(ctx, "ctx", original, edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff.Action != "create" || diff.ResourceVersion != "" || diff.Name != "copy" {
+		t.Fatal("expected a create preview for copy")
+	}
+	actions := dyn.Actions()
+	opts := actions[len(actions)-1].(clienttesting.CreateActionImpl).GetCreateOptions()
+	if !reflect.DeepEqual(opts.DryRun, []string{metav1.DryRunAll}) {
+		t.Fatalf("dryRun = %v, want All", opts.DryRun)
+	}
+
+	m, dyn := newSaveTestManager(t, testSecret())
+	if err := m.SaveResourceYAML(ctx, "ctx", original, edited, diff.ResourceVersion); err != nil {
+		t.Fatal(err)
+	}
+	actions = dyn.Actions()
+	if action := actions[len(actions)-1]; action.GetVerb() != "create" {
+		t.Fatalf("expected create, got %s", action.GetVerb())
+	}
+}
+
 func TestSaveResourceYAMLRefusesReadOnlyContext(t *testing.T) {
 	m, _ := newSaveTestManager(t, testSecret())
 	m.readOnly = map[string]bool{"ctx": true}
 	original := shownYAML(t, testSecret())
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, original); err != errReadOnly {
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, original, "7"); err != errReadOnly {
 		t.Fatalf("err = %v, want errReadOnly", err)
 	}
 }

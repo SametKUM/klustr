@@ -3446,6 +3446,7 @@ export interface MutationDiff {
     "action": string;
     "before": string;
     "after": string;
+    "resourceVersion": string;
 }
 
 export interface NamespaceDetail {
