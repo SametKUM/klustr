@@ -1724,6 +1724,13 @@ export interface FluxReceiverInfo {
     "createdAt": string;
 }
 
+export interface ForwardTargetInfo {
+    "name": string;
+    "port": number;
+    "count": number;
+    "error": string;
+}
+
 export interface GRPCRouteDetail {
     "name": string;
     "namespace": string;
@@ -3829,6 +3836,13 @@ export interface PortForwardInfo {
     "remotePort": number;
     "status": string;
     "error": string;
+    "serviceName": string;
+    "mode": string;
+    "protocol": string;
+    "readyPods": number;
+    "nextPod": string;
+    "targetPort": number;
+    "targets": ForwardTargetInfo[] | null;
 }
 
 /**
@@ -4271,6 +4285,15 @@ export interface ServiceDetail {
     "labels": { [_ in string]?: string } | null;
     "annotations": { [_ in string]?: string } | null;
     "createdAt": string;
+}
+
+export interface ServiceForwardPort {
+    "name": string;
+    "port": number;
+    "target": string;
+    "protocol": string;
+    "tlsRequired": boolean;
+    "ready": number;
 }
 
 export interface ServiceInfo {

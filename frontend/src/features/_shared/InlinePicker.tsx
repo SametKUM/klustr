@@ -14,6 +14,7 @@ type Props = {
   options: ReadonlyArray<string | Option>
   onChange: (value: string) => void
   ariaLabel: string
+  disabled?: boolean
   placeholder?: string
   minWidth?: number
   className?: string
@@ -29,6 +30,7 @@ export function InlinePicker({
   options,
   onChange,
   ariaLabel,
+  disabled,
   placeholder = 'Select…',
   minWidth = 120,
   className,
@@ -42,6 +44,8 @@ export function InlinePicker({
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button
+          type="button"
+          disabled={disabled}
           variant="outline"
           size="xs"
           aria-label={ariaLabel}

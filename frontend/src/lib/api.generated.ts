@@ -133,6 +133,7 @@ export type FluxProviderDetail = Strict<kube.FluxProviderDetail>
 export type FluxProviderInfo = Strict<kube.FluxProviderInfo>
 export type FluxReceiverDetail = Strict<kube.FluxReceiverDetail>
 export type FluxReceiverInfo = Strict<kube.FluxReceiverInfo>
+export type ForwardTargetInfo = Strict<kube.ForwardTargetInfo>
 export type GRPCRouteDetail = Strict<kube.GRPCRouteDetail>
 export type GRPCRouteInfo = Strict<kube.GRPCRouteInfo>
 export type GRPCRouteMatchDetail = Strict<kube.GRPCRouteMatchDetail>
@@ -324,6 +325,7 @@ export type ServiceAccountInfo = Strict<kube.ServiceAccountInfo>
 export type ServiceCIDRDetail = Strict<kube.ServiceCIDRDetail>
 export type ServiceCIDRInfo = Strict<kube.ServiceCIDRInfo>
 export type ServiceDetail = Strict<kube.ServiceDetail>
+export type ServiceForwardPort = Strict<kube.ServiceForwardPort>
 export type ServiceInfo = Strict<kube.ServiceInfo>
 export type ServicePortDetail = Strict<kube.ServicePortDetail>
 export type StatefulSetDetail = Strict<kube.StatefulSetDetail>
@@ -514,6 +516,7 @@ export const generatedApi = {
   getService: call(bindings.GetService),
   getServiceAccount: call(bindings.GetServiceAccount),
   getServiceCIDR: call(bindings.GetServiceCIDR),
+  getServiceForwardPorts: call(bindings.GetServiceForwardPorts),
   getStatefulSet: call(bindings.GetStatefulSet),
   getStorageClass: call(bindings.GetStorageClass),
   getSubjectAccess: call(bindings.GetSubjectAccess),
@@ -686,6 +689,7 @@ export const generatedApi = {
   listValidatingAdmissionPolicyBindings: call(bindings.ListValidatingAdmissionPolicyBindings),
   listValidatingWebhookConfigurations: call(bindings.ListValidatingWebhookConfigurations),
   listVolumeAttachments: call(bindings.ListVolumeAttachments),
+  nextPortForwardPod: call(bindings.NextPortForwardPod),
   openInSystemTerminal: call(bindings.OpenInSystemTerminal),
   openLocalTerminal: call(bindings.OpenLocalTerminal),
   openPodExecInSystemTerminal: call(bindings.OpenPodExecInSystemTerminal),
@@ -731,6 +735,7 @@ export const generatedApi = {
   startPodDebug: call(bindings.StartPodDebug),
   startPodLogs: call(bindings.StartPodLogs),
   startPortForward: call(bindings.StartPortForward),
+  startServicePortForward: call(bindings.StartServicePortForward),
   startTektonPipeline: call(bindings.StartTektonPipeline),
   startWatch: call(bindings.StartWatch),
   stopExec: call(bindings.StopExec),
