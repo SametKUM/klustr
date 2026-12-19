@@ -137,7 +137,7 @@ func (ops *yamlPatch) diff(path string, before, after, live map[string]any) erro
 			continue
 		}
 		if had != exists || !reflect.DeepEqual(old, current) {
-			return fmt.Errorf("resource changed at %s, refresh the YAML before editing", child)
+			return fmt.Errorf("resource changed at %s, compare your draft with the latest YAML", child)
 		}
 		switch {
 		case !want:

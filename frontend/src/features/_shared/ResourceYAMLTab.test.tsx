@@ -54,7 +54,25 @@ vi.mock('@/store/ui', () => ({
 vi.mock('@/lib/monaco', () => ({
   Editor: ({ value, onChange }: { value: string; onChange: (value: string) => void }) =>
     <button data-testid="editor" onClick={() => onChange(`${value}# edited\n`)}>{value}</button>,
-  DiffEditor: () => null,
+  DiffEditor: ({ original, modified, onMount, options }: {
+    original: string
+    modified: string
+    options: { readOnly: boolean }
+    onMount?: (editor: object) => void
+  }) => (
+    <div>
+      <output data-testid="left">{original}</output>
+      <output data-testid="right">{modified}</output>
+      {!options.readOnly && onMount && <button onClick={() => onMount({
+        getModel: () => null,
+        getModifiedEditor: () => ({
+          getValue: () => `${modified}# merged\n`,
+          onDidChangeModelContent: (changed: () => void) => changed(),
+        }),
+        onDidDispose: vi.fn(),
+      })}>Edit latest</button>}
+    </div>
+  ),
 }))
 
 vi.mock('./Copyable', () => ({
@@ -115,6 +133,21 @@ describe('ResourceYAMLTab', () => {
     container.remove()
     vi.restoreAllMocks()
   })
+
+  async function editPod() {
+    await act(async () => root.render(<QueryClientProvider client={new QueryClient()}>
+      <ResourceYAMLTab contextName="test-context" kind="Pod" namespace="default" name="api" />
+    </QueryClientProvider>))
+    await act(async () => button(container, 'Edit').click())
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="editor"]')!.click())
+  }
+
+  async function clickAndFlush(label: string) {
+    await act(async () => {
+      button(document.body, label).click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  }
 
   it('warns about a live change and refreshes the displayed YAML on demand', async () => {
     const refresh = deferred<string>()
@@ -221,20 +254,66 @@ describe('ResourceYAMLTab', () => {
       action: 'update', before: original, after: edited, reviewID: '42',
     })
     mocks.saveResourceYAML.mockResolvedValue(undefined)
-    const queryClient = new QueryClient()
-    await act(async () => root.render(<QueryClientProvider client={queryClient}>
-      <ResourceYAMLTab contextName="test-context" kind="Pod" namespace="default" name="api" />
-    </QueryClientProvider>))
-    await act(async () => button(container, 'Edit').click())
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="editor"]')!.click())
-    await act(async () => {
-      button(container, 'Review & apply').click()
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    })
+    await editPod()
+    await clickAndFlush('Review & apply')
     expect(mocks.dryRunSaveResourceYAML).toHaveBeenCalledWith('test-context', original, edited)
     expect(mocks.saveResourceYAML).not.toHaveBeenCalled()
     await act(async () => button(document.body, 'Apply').click())
     expect(mocks.saveResourceYAML).toHaveBeenCalledWith('test-context', original, edited, '42')
+  })
+
+  it('requires a new preview after a stale save and keeps the draft', async () => {
+    const original = 'kind: Pod\n'
+    const edited = `${original}# edited\n`
+    mocks.getResourceYAML.mockResolvedValue(original)
+    mocks.dryRunSaveResourceYAML
+      .mockResolvedValueOnce({ action: 'update', before: original, after: edited, reviewID: 'first' })
+      .mockResolvedValueOnce({ action: 'update', before: original, after: edited, reviewID: 'second' })
+    mocks.saveResourceYAML.mockRejectedValueOnce('resource changed since preview').mockResolvedValueOnce(undefined)
+    await editPod()
+    await clickAndFlush('Review & apply')
+    await clickAndFlush('Apply')
+    expect(document.body.textContent).toContain('resource changed since preview')
+    expect(() => button(document.body, 'Apply')).toThrow()
+    await clickAndFlush('Review again')
+    expect(mocks.dryRunSaveResourceYAML).toHaveBeenCalledTimes(2)
+    expect(mocks.saveResourceYAML).toHaveBeenCalledTimes(1)
+    await clickAndFlush('Apply')
+    expect(mocks.saveResourceYAML).toHaveBeenLastCalledWith('test-context', original, edited, 'second')
+  })
+
+  it('preserves a dirty draft on refresh and reviews a manual merge against the latest YAML', async () => {
+    const original = 'kind: Pod\n'
+    const latest = 'kind: Pod\nmetadata: {name: api}\n'
+    mocks.getResourceYAML.mockResolvedValueOnce(original).mockResolvedValue(latest)
+    mocks.dryRunSaveResourceYAML.mockRejectedValueOnce('resource changed at /spec/containers')
+      .mockResolvedValueOnce({ action: 'update', before: latest, after: latest, reviewID: 'new' })
+    await editPod()
+    await clickAndFlush('Refresh')
+    expect(document.querySelector('[data-testid="left"]')?.textContent).toBe(`${original}# edited\n`)
+    expect(document.querySelector('[data-testid="right"]')?.textContent).toBe(latest)
+    expect(button(document.body, 'Use merged draft').disabled).toBe(true)
+    await clickAndFlush('Back to draft')
+    await clickAndFlush('Review & apply')
+    expect(mocks.dryRunSaveResourceYAML).toHaveBeenCalledWith('test-context', original, `${original}# edited\n`)
+    await clickAndFlush('Compare latest')
+    await clickAndFlush('Edit latest')
+    await clickAndFlush('Use merged draft')
+    expect(mocks.setDetailDirty).toHaveBeenLastCalledWith(true)
+    await clickAndFlush('Review & apply')
+    expect(mocks.dryRunSaveResourceYAML).toHaveBeenLastCalledWith('test-context', latest, `${latest}# merged\n`)
+    expect(mocks.saveResourceYAML).not.toHaveBeenCalled()
+  })
+
+  it('keeps the draft and its baseline when loading the latest YAML fails', async () => {
+    const original = 'kind: Pod\n'
+    mocks.getResourceYAML.mockResolvedValueOnce(original).mockRejectedValueOnce('offline')
+    mocks.dryRunSaveResourceYAML.mockRejectedValueOnce('offline')
+    await editPod()
+    await clickAndFlush('Refresh')
+    expect(container.textContent).toContain('Refresh failed: offline')
+    await clickAndFlush('Review & apply')
+    expect(mocks.dryRunSaveResourceYAML).toHaveBeenCalledWith('test-context', original, `${original}# edited\n`)
   })
 
   it('drops the draft on a confirmed discard even when it stays mounted', async () => {
