@@ -10,7 +10,7 @@ import { deltaTouches, onKubeChange } from '@/lib/events'
 import { BrowserOpenURL } from '@/lib/runtime'
 import { usePortForwards } from '@/store/portForwards'
 import type { SelectedResource } from '@/store/ui'
-import { forwardURL, routes, routingMode, suggestLocalPort, type Route } from './serviceForward'
+import { forwardAddress, forwardURL, routes, routingMode, suggestLocalPort, type Route } from './serviceForward'
 
 type Props = {
   contextName: string | null
@@ -87,7 +87,7 @@ export function ServiceForwardDialog({ contextName, resource, onOpenChange }: Pr
       return api.startServicePortForward(contextName, namespace, name, Number(localPort), port.port, route, protocol)
     },
     onSuccess: (info) => {
-      toast.success(`Forwarding localhost:${info.localPort} → service/${name}:${info.remotePort}`)
+      toast.success(`Forwarding ${forwardAddress(info)} → service/${name}:${info.remotePort}`)
       const url = forwardURL(info)
       if (browse && url) BrowserOpenURL(url)
       onOpenChange(false)

@@ -12,9 +12,14 @@ export function routingMode(mode: Route, protocol: string): Route {
   return mode === 'page' && protocol !== 'http' ? 'single' : mode
 }
 
-export function forwardURL(info: Pick<PortForwardInfo, 'protocol' | 'localPort'>) {
+// The Service listener binds only IPv4. localhost may reach another app on ::1.
+export function forwardAddress(info: Pick<PortForwardInfo, 'serviceName' | 'localPort'>) {
+  return `${info.serviceName ? '127.0.0.1' : 'localhost'}:${info.localPort}`
+}
+
+export function forwardURL(info: Pick<PortForwardInfo, 'serviceName' | 'protocol' | 'localPort'>) {
   if (info.protocol === 'tcp') return null
-  return `${info.protocol === 'https' ? 'https' : 'http'}://localhost:${info.localPort}`
+  return `${info.protocol === 'https' ? 'https' : 'http'}://${forwardAddress(info)}`
 }
 
 export function suggestLocalPort(remote: number, used: Set<number>): number {

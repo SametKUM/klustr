@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { toast } from 'sonner'
 import { api, type PortForwardInfo } from '@/lib/api'
-import { forwardURL, routes } from './serviceForward'
+import { forwardAddress, forwardURL, routes } from './serviceForward'
 import { BrowserOpenURL } from '@/lib/runtime'
 import { usePortForwards } from '@/store/portForwards'
 
@@ -89,7 +89,7 @@ function ForwardDetails({ info }: { info: PortForwardInfo }) {
   const service = info.serviceName
   const unit = info.mode === 'page' ? 'load' : 'connection'
   const target = service ? 'service/' + service : info.podName
-  const label = `localhost:${info.localPort} → ${target}:${info.remotePort}`
+  const label = `${forwardAddress(info)} → ${target}:${info.remotePort}`
   const next = useMutation({
     mutationFn: () => api.nextPortForwardPod(info.id),
     onError: (error) => toast.error(String(error)),

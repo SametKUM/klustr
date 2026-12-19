@@ -80,10 +80,10 @@ it('resets page routing when switching to TLS and opens the assigned HTTPS port'
   expect(document.querySelector<HTMLButtonElement>('button[aria-label="Protocol"]')!.disabled).toBe(true)
   expect(routes[2].disabled).toBe(true)
   expect(routes[0].checked).toBe(true)
-  mocks.startServicePortForward.mockResolvedValue({ protocol: 'https', localPort: 38443, remotePort: 443 })
+  mocks.startServicePortForward.mockResolvedValue({ serviceName: 'web', protocol: 'https', localPort: 38443, remotePort: 443 })
   await act(async () => startButton().click())
   expect(mocks.startServicePortForward).toHaveBeenCalledWith('ctx-b', 'apps', 'web', 8443, 443, 'single', 'https')
-  expect(mocks.open).toHaveBeenCalledWith('https://localhost:38443')
+  expect(mocks.open).toHaveBeenCalledWith('https://127.0.0.1:38443')
 })
 
 it('follows readiness for the selected context while the dialog is open', async () => {
@@ -102,10 +102,10 @@ it('lets users override an inferred HTTPS protocol on a plain HTTP target', asyn
   await choose('Protocol', 'HTTP')
   const page = document.querySelectorAll<HTMLInputElement>('input[name="routing"]')[2]
   await act(async () => page.click())
-  mocks.startServicePortForward.mockResolvedValue({ protocol: 'http', localPort: 8443, remotePort: 8443 })
+  mocks.startServicePortForward.mockResolvedValue({ serviceName: 'web', protocol: 'http', localPort: 8443, remotePort: 8443 })
   await act(async () => startButton().click())
   expect(mocks.startServicePortForward).toHaveBeenCalledWith('ctx-b', 'apps', 'web', 8443, 8443, 'page', 'http')
-  expect(mocks.open).toHaveBeenCalledWith('http://localhost:8443')
+  expect(mocks.open).toHaveBeenCalledWith('http://127.0.0.1:8443')
 })
 
 it('ignores unrelated events and keeps the selected port across failed refreshes', async () => {
