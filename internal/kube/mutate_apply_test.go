@@ -32,6 +32,31 @@ func TestResourceYAMLDecodeErrorsExcludeDraft(t *testing.T) {
 	}
 }
 
+func TestSaveResourceYAMLRejectsHiddenFields(t *testing.T) {
+	m, dyn := newSaveTestManager(t, testSecret())
+	original := shownYAML(t, testSecret())
+	for _, path := range hiddenYAMLFields {
+		field := strings.Join(path, ".")
+		t.Run(field, func(t *testing.T) {
+			obj := mustUnstructured(t, original)
+			if err := unstructured.SetNestedField(obj.Object, nil, path...); err != nil {
+				t.Fatal(err)
+			}
+			draft, err := obj.MarshalJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = m.DryRunSaveResourceYAML(context.Background(), "ctx", original, string(draft))
+			if err == nil || !strings.Contains(err.Error(), "remove "+field+" from the draft") {
+				t.Fatalf("expected instructions to remove %s, got %v", field, err)
+			}
+		})
+	}
+	if len(dyn.Actions()) != 0 {
+		t.Fatal("draft containing hidden fields reached the API")
+	}
+}
+
 func TestSaveResourceYAMLCRDValues(t *testing.T) {
 	gvr := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "counters"}
 	crds := []fakeCRD{{gvr: gvr, kind: "Counter"}}

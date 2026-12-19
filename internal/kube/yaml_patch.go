@@ -30,6 +30,21 @@ func decodeResourceYAML(body string) (*unstructured.Unstructured, error) {
 	return obj, nil
 }
 
+// A hidden field has no baseline for conflict detection. Refreshing the
+// editor will never supply one, even if the live resource has the field.
+func validateYAMLDraft(obj *unstructured.Unstructured) error {
+	for _, path := range hiddenYAMLFields {
+		_, found, err := unstructured.NestedFieldNoCopy(obj.Object, path...)
+		if err != nil {
+			return fmt.Errorf("invalid YAML: metadata must be a mapping")
+		}
+		if found {
+			return fmt.Errorf("remove %s from the draft (hidden in the YAML tab)", strings.Join(path, "."))
+		}
+	}
+	return nil
+}
+
 var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
 
 // JSON Patch distinguishes explicit nulls in nullable CRD fields from removals.

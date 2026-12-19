@@ -190,15 +190,21 @@ func (m *ClientManager) GetResourceYAML(ctx context.Context, contextName, kind, 
 	return string(data), nil
 }
 
+var hiddenYAMLFields = [][]string{
+	{"metadata", "managedFields"},
+	{"metadata", "creationTimestamp"},
+	{"metadata", "generation"},
+	{"metadata", "resourceVersion"},
+	{"metadata", "uid"},
+	{"metadata", "selfLink"},
+	{"metadata", "ownerReferences"},
+	{"status"},
+}
+
 func sanitizeForYAML(obj *unstructured.Unstructured) {
-	unstructured.RemoveNestedField(obj.Object, "metadata", "managedFields")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "creationTimestamp")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "generation")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "resourceVersion")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "uid")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "selfLink")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "ownerReferences")
-	unstructured.RemoveNestedField(obj.Object, "status")
+	for _, path := range hiddenYAMLFields {
+		unstructured.RemoveNestedField(obj.Object, path...)
+	}
 }
 
 func (m *ClientManager) ApplyResourceYAML(ctx context.Context, contextName, yamlBody string) error {
@@ -302,6 +308,9 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 	obj, err := decodeResourceYAML(edited)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid YAML: %w", err)
+	}
+	if err := validateYAMLDraft(obj); err != nil {
+		return nil, nil, err
 	}
 	gvr, err := m.resolveGVK(contextName, obj.GroupVersionKind())
 	if err != nil {
