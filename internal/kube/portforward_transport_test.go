@@ -8,20 +8,112 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	constants "k8s.io/apimachinery/pkg/util/portforward"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/streaming/pkg/httpstream"
 	httpstreamspdy "k8s.io/streaming/pkg/httpstream/spdy"
 )
+
+func TestServiceForwardRemoteRefusal(t *testing.T) {
+	for _, mode := range []string{forwardSingle, forwardConnection} {
+		t.Run(mode, func(t *testing.T) {
+			var attempts, accepted atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					http.Error(w, "use SPDY", http.StatusBadRequest)
+					return
+				}
+				reject := attempts.Add(1) == 1
+				w.Header().Set(httpstream.HeaderProtocolVersion, portforward.PortForwardProtocolV1Name)
+				conn := httpstreamspdy.NewResponseUpgrader().UpgradeResponse(w, r, func(s httpstream.Stream, ready <-chan struct{}) error {
+					go func() {
+						defer s.Close()
+						<-ready
+						switch s.Headers().Get(corev1.StreamType) {
+						case corev1.StreamTypeError:
+							if reject {
+								_, _ = io.WriteString(s, "connection refused")
+							}
+						case corev1.StreamTypeData:
+							// The second accepted connection closes without a reply.
+							if !reject && accepted.Add(1) == 1 {
+								_, _ = io.WriteString(s, "hello")
+							}
+						}
+					}()
+					return nil
+				})
+				if conn != nil {
+					defer conn.Close()
+					<-conn.CloseChan()
+				}
+			}))
+			t.Cleanup(server.Close)
+			selector := map[string]string{"app": "web"}
+			m := serviceTestManager(t, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "apps"},
+				Spec:       corev1.ServiceSpec{Selector: selector, Ports: []corev1.ServicePort{{Port: 80}}},
+			}, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "apps", Labels: selector},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+			})
+			t.Cleanup(m.pf.stopAll)
+			m.cache = make(map[string]*kubernetes.Clientset)
+			m.rules = &clientcmd.ClientConfigLoadingRules{ExplicitPath: filepath.Join(t.TempDir(), "config")}
+			if err := clientcmd.WriteToFile(clientcmdapi.Config{
+				Contexts: map[string]*clientcmdapi.Context{"ctx": {Cluster: "test"}},
+				Clusters: map[string]*clientcmdapi.Cluster{"test": {Server: server.URL}},
+			}, m.rules.ExplicitPath); err != nil {
+				t.Fatal(err)
+			}
+			info, err := m.StartServicePortForward("ctx", "apps", "web", 0, 80, mode, "tcp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			updates := make(chan struct{}, 2)
+			m.pf.setOnChange(func() { updates <- struct{}{} })
+			for i, want := range []string{"", "hello", ""} {
+				c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", info.LocalPort), time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				data, err := io.ReadAll(c)
+				c.Close()
+				if err != nil || string(data) != want {
+					t.Fatalf("attempt %d: got %q, %v", i, data, err)
+				}
+				receivePFTest(t, updates)
+				got := m.ListPortForwards()[0]
+				target := got.Targets[0]
+				if i == 0 && (got.Status != "degraded" || target.Error == "" || target.Count != 0) {
+					t.Fatalf("remote refusal counted or hidden: %+v", got)
+				}
+				if i > 0 && (got.Status != "ready" || target.Error != "" || target.Count != i) {
+					t.Fatalf("successful connection %d misreported: %+v", i, got)
+				}
+			}
+			if attempts.Load() != 2 {
+				t.Fatalf("expected one replacement tunnel, got %d tunnels", attempts.Load())
+			}
+		})
+	}
+}
 
 type pfTransportRequests struct {
 	mu      sync.Mutex

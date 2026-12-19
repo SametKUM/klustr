@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +14,44 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"k8s.io/client-go/tools/portforward"
+	"k8s.io/streaming/pkg/httpstream"
 )
+
+type tunnelBuilder func(context.Context, chan struct{}, context.CancelCauseFunc) (portForwarder, error)
+
+// client-go closes the multiplexed connection on a Pod error before closing
+// the local socket. Mark this session synchronously so an empty read can tell
+// a refusal from a clean EOF even if ForwardPorts hasn't returned yet.
+type tunnelStream struct {
+	httpstream.Connection
+	fail context.CancelCauseFunc
+}
+
+func (c *tunnelStream) Close() error {
+	c.fail(portforward.ErrLostConnectionToPod)
+	return c.Connection.Close()
+}
+
+func (c *tunnelStream) CreateStream(headers http.Header) (httpstream.Stream, error) {
+	stream, err := c.Connection.CreateStream(headers)
+	if err != nil {
+		c.fail(err)
+	}
+	return stream, err
+}
+
+func newTunnelForwarder(ctx context.Context, dialer httpstream.Dialer, port uint16, ready chan struct{}, fail context.CancelCauseFunc) (portForwarder, error) {
+	tracked := pfDialer(func(protocols ...string) (httpstream.Connection, string, error) {
+		conn, protocol, err := dialer.Dial(protocols...)
+		if err != nil {
+			return nil, "", err
+		}
+		return &tunnelStream{Connection: conn, fail: fail}, protocol, nil
+	})
+	return portforward.NewOnAddressesForStreamingWithContext(ctx, tracked, []string{"127.0.0.1"}, []string{fmt.Sprintf("0:%d", port)}, ready, io.Discard, io.Discard)
+}
 
 // Concurrent requests for a page share the same client-go tunnel. A dropped
 // tunnel is reopened on the next request, without replaying any application data.
@@ -23,58 +61,60 @@ type podTunnel struct {
 	idle    *time.Timer
 	ctx     context.Context
 	cancel  context.CancelFunc
-	build   buildForwarder
+	build   tunnelBuilder
 	mu      sync.Mutex
 	addr    string
 	session context.Context
 	stop    context.CancelCauseFunc
 }
 
-func (t *podTunnel) address() (string, error) {
+func (t *podTunnel) address() (string, context.Context, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.ctx.Err(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if t.session != nil && t.session.Err() == nil {
-		return t.addr, nil
+		return t.addr, t.session, nil
 	}
 	ctx, cancel := context.WithCancelCause(t.ctx)
-	port, done, err := runPortForward(ctx, t.build)
+	port, done, err := runPortForward(ctx, func(ctx context.Context, ready chan struct{}) (portForwarder, error) {
+		return t.build(ctx, ready, cancel)
+	})
 	if err != nil {
 		cancel(err)
-		return "", err
+		return "", nil, err
 	}
 	t.addr = fmt.Sprintf("127.0.0.1:%d", port.Local)
 	t.session, t.stop = ctx, cancel
 	go func() {
 		cancel(<-done)
 	}()
-	return t.addr, nil
+	return t.addr, ctx, nil
 }
 
 // Reopen a stale listener once, only before any application bytes are sent.
-func (t *podTunnel) dial(ctx context.Context) (net.Conn, error) {
+func (t *podTunnel) dial(ctx context.Context) (net.Conn, context.Context, error) {
 	dialer := net.Dialer{Timeout: pfReadyTimeout}
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		addr, err := t.address()
+		addr, session, err := t.address()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		conn, err := dialer.DialContext(ctx, "tcp4", addr)
 		if err == nil || ctx.Err() != nil || !errors.Is(err, syscall.ECONNREFUSED) {
-			return conn, err
+			return conn, session, err
 		}
 		t.mu.Lock()
-		if addr == t.addr {
+		if session == t.session {
 			t.stop(err)
 		}
 		t.mu.Unlock()
 		if attempt > 0 {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 }
@@ -151,7 +191,7 @@ func (r *serviceForward) serve(listener net.Listener) error {
 func (v *forwardVisit) relay(client net.Conn) {
 	defer v.release()
 	defer func() { _ = client.Close() }()
-	upstream, err := v.tunnel.dial(v.clients)
+	upstream, session, err := v.tunnel.dial(v.clients)
 	if err != nil {
 		v.report(true)
 		return
@@ -159,7 +199,6 @@ func (v *forwardVisit) relay(client net.Conn) {
 	defer func() { _ = upstream.Close() }()
 	stop := context.AfterFunc(v.clients, func() { _ = upstream.Close() })
 	defer stop()
-	v.report(false)
 	go func() {
 		_, err := io.Copy(upstream, client)
 		if err == nil {
@@ -170,7 +209,15 @@ func (v *forwardVisit) relay(client net.Conn) {
 		}
 		_ = upstream.Close()
 	}()
-	_, _ = io.Copy(client, upstream)
+	// Dial only reached the local listener. Count on the first Pod byte, or
+	// on a clean close for protocols that send no response.
+	reader := bufio.NewReader(upstream)
+	if _, err := reader.Peek(1); err != nil {
+		v.report(!errors.Is(err, io.EOF) || session.Err() != nil)
+		return
+	}
+	v.report(false)
+	_, _ = io.Copy(client, reader)
 }
 
 // Fetch metadata distinguishes top-level navigations from the page's assets,
@@ -201,7 +248,8 @@ func (r *serviceForward) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		Transport: &http.Transport{
 			DisableKeepAlives: true, DisableCompression: true,
 			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				return visit.tunnel.dial(req.Context())
+				conn, _, err := visit.tunnel.dial(req.Context())
+				return conn, err
 			},
 		},
 		ModifyResponse: func(resp *http.Response) error {

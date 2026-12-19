@@ -29,7 +29,7 @@ type serviceForward struct {
 	ctx     context.Context
 	mode    string
 	resolve func() ([]forwardTarget, error)
-	build   func(forwardTarget) buildForwarder
+	build   func(forwardTarget) tunnelBuilder
 	notify  func()
 
 	refreshMu     sync.Mutex
@@ -79,8 +79,8 @@ func (m *ClientManager) StartServicePortForward(contextName, namespace, name str
 		}
 		return nil, fmt.Errorf("Service does not expose TCP port %d", servicePort)
 	}
-	build := func(target forwardTarget) buildForwarder {
-		return func(ctx context.Context, ready chan struct{}) (portForwarder, error) {
+	build := func(target forwardTarget) tunnelBuilder {
+		return func(ctx context.Context, ready chan struct{}, fail context.CancelCauseFunc) (portForwarder, error) {
 			cs, err := m.Clientset(contextName)
 			if err != nil {
 				return nil, err
@@ -89,14 +89,18 @@ func (m *ClientManager) StartServicePortForward(contextName, namespace, name str
 			if err != nil {
 				return nil, err
 			}
-			return newPortForwarder(ctx, cs, cfg, namespace, target.name, 0, target.port, ready)
+			dialer, err := newPortForwardDialer(ctx, cs, cfg, namespace, target.name)
+			if err != nil {
+				return nil, err
+			}
+			return newTunnelForwarder(ctx, dialer, target.port, ready, fail)
 		}
 	}
 	info := PortForwardInfo{Context: contextName, Namespace: namespace, ServiceName: name, LocalPort: localPort, RemotePort: servicePort, Mode: mode, Protocol: protocol}
 	return m.pf.startService(info, resolve, build)
 }
 
-func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwardTarget, error), build func(forwardTarget) buildForwarder) (PortForwardInfo, error) {
+func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwardTarget, error), build func(forwardTarget) tunnelBuilder) (PortForwardInfo, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	clients, disconnect := context.WithCancel(ctx)
 	route := &serviceForward{
@@ -131,7 +135,7 @@ func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwa
 		return PortForwardInfo{}, err
 	}
 	defer first.release()
-	if _, err = first.tunnel.address(); err != nil {
+	if _, _, err = first.tunnel.address(); err != nil {
 		return PortForwardInfo{}, err
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", info.LocalPort))

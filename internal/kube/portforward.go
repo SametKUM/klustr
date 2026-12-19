@@ -100,6 +100,15 @@ func newPortForwarder(
 	localPort, remotePort uint16,
 	readyCh chan struct{},
 ) (portForwarder, error) {
+	dialer, err := newPortForwardDialer(ctx, cs, restCfg, namespace, podName)
+	if err != nil {
+		return nil, err
+	}
+	ports := []string{fmt.Sprintf("%d:%d", localPort, remotePort)}
+	return portforward.NewOnAddressesForStreamingWithContext(ctx, dialer, []string{"localhost"}, ports, readyCh, io.Discard, io.Discard)
+}
+
+func newPortForwardDialer(ctx context.Context, cs *kubernetes.Clientset, restCfg *rest.Config, namespace, podName string) (httpstream.Dialer, error) {
 	transport, upgrader, err := newStreamingSPDYTransport(ctx, restCfg)
 	if err != nil {
 		return nil, err
@@ -122,11 +131,9 @@ func newPortForwarder(
 	if err != nil {
 		return nil, err
 	}
-	dialer := portforward.NewFallbackDialerForStreaming(websocketDialer, spdyDialer, func(err error) bool {
+	return portforward.NewFallbackDialerForStreaming(websocketDialer, spdyDialer, func(err error) bool {
 		return ctx.Err() == nil && shouldFallbackStreaming(err)
-	})
-	ports := []string{fmt.Sprintf("%d:%d", localPort, remotePort)}
-	return portforward.NewOnAddressesForStreamingWithContext(ctx, dialer, []string{"localhost"}, ports, readyCh, io.Discard, io.Discard)
+	}), nil
 }
 
 func newPFWebSocketDialer(ctx context.Context, cfg *rest.Config, endpoint *url.URL) (httpstream.Dialer, error) {

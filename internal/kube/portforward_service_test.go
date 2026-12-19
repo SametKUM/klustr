@@ -166,8 +166,8 @@ func startServiceHarness(t *testing.T, mode string, tls bool) *serviceHarness {
 		}
 		return h.targets, nil
 	}
-	build := func(target forwardTarget) buildForwarder {
-		return func(ctx context.Context, ready chan struct{}) (portForwarder, error) {
+	build := func(target forwardTarget) tunnelBuilder {
+		return func(ctx context.Context, ready chan struct{}, _ context.CancelCauseFunc) (portForwarder, error) {
 			return &fakePortForwarder{run: func() error { close(ready); <-ctx.Done(); return nil },
 				ports: func() ([]portforward.ForwardedPort, error) {
 					return []portforward.ForwardedPort{{Local: servers[target.name], Remote: target.port}}, nil
@@ -359,18 +359,18 @@ func TestServiceForwardFailedTunnel(t *testing.T) {
 	r := h.m.pf.sessions[h.info.ID].service
 	r.mu.Lock()
 	build := r.build
-	r.build = func(target forwardTarget) buildForwarder {
+	r.build = func(target forwardTarget) tunnelBuilder {
 		open := build(target)
 		if target.name != "b" {
 			return open
 		}
 		fail := true
-		return func(ctx context.Context, ready chan struct{}) (portForwarder, error) {
+		return func(ctx context.Context, ready chan struct{}, cancel context.CancelCauseFunc) (portForwarder, error) {
 			if fail {
 				fail = false
 				return nil, errors.New("test transport failure")
 			}
-			return open(ctx, ready)
+			return open(ctx, ready, cancel)
 		}
 	}
 	r.mu.Unlock()
