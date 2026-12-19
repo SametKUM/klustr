@@ -18,18 +18,27 @@ func TestSaveResourceYAMLCRDValues(t *testing.T) {
 	gvr := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "counters"}
 	crds := []fakeCRD{{gvr: gvr, kind: "Counter"}}
 	const manifest = "apiVersion: example.io/v1\nkind: Counter\nmetadata: {name: demo}\nspec: "
+	counter := func(spec map[string]any) *unstructured.Unstructured {
+		obj := mustUnstructured(t, manifest+"{}")
+		obj.SetResourceVersion("1")
+		obj.Object["spec"] = spec
+		return obj
+	}
 	for _, tc := range []struct {
-		name, before, after string
-		present             bool
+		name    string
+		before  map[string]any
+		after   string
+		present bool
 	}{
-		{"set null", "{offset: 1}", "{offset: null}", true},
-		{"add null", "{}", "{offset: null}", true},
-		{"remove null", "{offset: null}", "{}", false},
+		{"set null", map[string]any{"offset": int64(1)}, "{offset: null}", true},
+		{"add null", map[string]any{}, "{offset: null}", true},
+		{"remove null", map[string]any{"offset": nil}, "{}", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, dyn := fakeCRDManager(t, crds, mustUnstructured(t, manifest+tc.before))
+			obj := counter(tc.before)
+			m, dyn := fakeCRDManager(t, crds, obj)
 			ctx := context.Background()
-			if err := m.SaveResourceYAML(ctx, "ctx", manifest+tc.before, manifest+tc.after); err != nil {
+			if err := m.SaveResourceYAML(ctx, "ctx", shownYAML(t, obj), manifest+tc.after); err != nil {
 				t.Fatal(err)
 			}
 			got, err := dyn.Resource(gvr).Get(ctx, "demo", metav1.GetOptions{})
@@ -44,10 +53,10 @@ func TestSaveResourceYAMLCRDValues(t *testing.T) {
 	}
 
 	t.Run("large integer", func(t *testing.T) {
-		const original = manifest + "{offset: 9007199254740992}"
 		const edited = manifest + "{offset: 9007199254740993}"
-		m, dyn := fakeCRDManager(t, crds, mustUnstructured(t, original))
-		if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err != nil {
+		obj := counter(map[string]any{"offset": int64(9007199254740992)})
+		m, dyn := fakeCRDManager(t, crds, obj)
+		if err := m.SaveResourceYAML(context.Background(), "ctx", shownYAML(t, obj), edited); err != nil {
 			t.Fatal(err)
 		}
 		// Check the wire representation before the fake client decodes numbers.
@@ -111,6 +120,84 @@ func TestSaveResourceYAMLKeepsChangesMadeSinceLoad(t *testing.T) {
 	data, _, _ := unstructured.NestedStringMap(getTestSecret(t, dyn).Object, "data")
 	if want := map[string]string{"A": "MQ==", "C": "Mw=="}; !reflect.DeepEqual(data, want) {
 		t.Fatalf("data = %v, want %v", data, want)
+	}
+}
+
+func TestSaveResourceYAMLListEdit(t *testing.T) {
+	const original = `apiVersion: apps/v1
+kind: Deployment
+metadata: {name: demo, namespace: apps}
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: app:v1
+`
+	edited := strings.Replace(original, "app:v1", "app:v2", 1)
+	ctx := context.Background()
+	live := mustUnstructured(t, original)
+	live.SetResourceVersion("7")
+	preview, _ := newSaveTestManager(t, live)
+	diff, err := preview.DryRunSaveResourceYAML(ctx, "ctx", original, edited)
+	if err != nil || !strings.Contains(diff.After, "app:v2") {
+		t.Fatalf("expected a successful image edit, got %v, %v", diff, err)
+	}
+
+	live = mustUnstructured(t, original+"      - name: sidecar\n        image: metrics:v1\n")
+	live.SetResourceVersion("8")
+	m, dyn := newSaveTestManager(t, live)
+	_, err = m.DryRunSaveResourceYAML(ctx, "ctx", original, edited)
+	if err == nil || !strings.Contains(err.Error(), "/spec/template/spec/containers") {
+		t.Fatalf("expected a conflict on containers, got %v", err)
+	}
+	if err := m.SaveResourceYAML(ctx, "ctx", original, edited); err == nil {
+		t.Fatal("save would overwrite the new sidecar")
+	}
+	for _, action := range dyn.Actions() {
+		if action.GetVerb() != "get" {
+			t.Fatalf("unexpected %s on conflict", action.GetVerb())
+		}
+	}
+}
+
+func TestSaveResourceYAMLRejectsConcurrentMapChanges(t *testing.T) {
+	original := shownYAML(t, testSecret())
+	for _, tc := range []struct {
+		name, edited string
+		live         map[string]string
+	}{
+		{"delete changed key", strings.Replace(original, "  B: Mg==\n", "", 1), map[string]string{"B": "Mw=="}},
+		{"add existing key", strings.Replace(original, "data:\n", "data:\n  C: MQ==\n", 1), map[string]string{"C": "Mw=="}},
+		{"delete changed map", strings.Replace(original, "data:\n  A: MQ==\n  B: Mg==\n", "", 1), map[string]string{"C": "Mw=="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := testSecret()
+			if err := unstructured.SetNestedStringMap(live.Object, tc.live, "data"); err != nil {
+				t.Fatal(err)
+			}
+			m, _ := newSaveTestManager(t, live)
+			if err := m.SaveResourceYAML(context.Background(), "ctx", original, tc.edited); err == nil {
+				t.Fatal("save would overwrite a concurrent change")
+			}
+		})
+	}
+}
+
+func TestSaveResourceYAMLGuardsVersionBetweenGetAndPatch(t *testing.T) {
+	m, dyn := newSaveTestManager(t, testSecret())
+	original := shownYAML(t, testSecret())
+	edited := strings.Replace(original, "  B: Mg==\n", "", 1)
+	dyn.PrependReactor("patch", "secrets", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		newer := testSecret()
+		newer.SetResourceVersion("8")
+		return false, nil, dyn.Tracker().Update(action.GetResource(), newer, "apps")
+	})
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err == nil {
+		t.Fatal("stale patch succeeded")
+	}
+	if got := getTestSecret(t, dyn); got.GetResourceVersion() != "8" || !reflect.DeepEqual(got.Object["data"], testSecret().Object["data"]) {
+		t.Fatal("expected the newer version to remain untouched")
 	}
 }
 

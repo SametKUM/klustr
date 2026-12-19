@@ -2,6 +2,7 @@ package kube
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -29,35 +30,53 @@ var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
 // JSON Patch distinguishes explicit nulls in nullable CRD fields from removals.
 type yamlPatch []map[string]any
 
-func resourceYAMLPatch(shown, edited *unstructured.Unstructured) ([]byte, error) {
-	ops := yamlPatch{}
-	ops.diff("", shown.Object, edited.Object)
+func resourceYAMLPatch(shown, edited, live *unstructured.Unstructured) ([]byte, error) {
+	// Check the version in the same request as the writes to close the race
+	// between fetching the live object and patching it.
+	ops := yamlPatch{{"op": "test", "path": "/metadata/resourceVersion", "value": live.GetResourceVersion()}}
+	if err := ops.diff("", shown.Object, edited.Object, live.Object); err != nil {
+		return nil, err
+	}
 	return json.Marshal(ops)
 }
 
-func (ops *yamlPatch) diff(path string, before, after map[string]any) {
-	for _, key := range slices.Sorted(maps.Keys(before)) {
-		if _, ok := after[key]; !ok {
-			*ops = append(*ops, map[string]any{"op": "remove", "path": path + "/" + escapePointerToken.Replace(key)})
-		}
-	}
-	for _, key := range slices.Sorted(maps.Keys(after)) {
-		old, exists := before[key]
-		value := after[key]
-		if exists && reflect.DeepEqual(old, value) {
+// Merge independent map edits. Lists have no universal identity key across
+// built-ins and CRDs, so replacing a concurrently changed list is a conflict.
+func (ops *yamlPatch) diff(path string, before, after, live map[string]any) error {
+	keys := maps.Clone(after)
+	maps.Copy(keys, before)
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		old, had := before[key]
+		value, want := after[key]
+		if had == want && reflect.DeepEqual(old, value) {
 			continue
 		}
+		current, exists := live[key]
+		if exists == want && reflect.DeepEqual(current, value) {
+			continue
+		}
+
 		child := path + "/" + escapePointerToken.Replace(key)
 		oldMap, wasMap := old.(map[string]any)
 		newMap, isMap := value.(map[string]any)
-		if wasMap && isMap {
-			ops.diff(child, oldMap, newMap)
+		liveMap, stillMap := current.(map[string]any)
+		if (wasMap || !had) && isMap && stillMap {
+			if err := ops.diff(child, oldMap, newMap, liveMap); err != nil {
+				return err
+			}
 			continue
 		}
-		op := "add"
-		if exists {
-			op = "replace"
+		if had != exists || !reflect.DeepEqual(old, current) {
+			return fmt.Errorf("resource changed at %s, refresh the YAML before editing", child)
 		}
-		*ops = append(*ops, map[string]any{"op": op, "path": child, "value": value})
+		switch {
+		case !want:
+			*ops = append(*ops, map[string]any{"op": "remove", "path": child})
+		case !had:
+			*ops = append(*ops, map[string]any{"op": "add", "path": child, "value": value})
+		default:
+			*ops = append(*ops, map[string]any{"op": "replace", "path": child, "value": value})
+		}
 	}
+	return nil
 }

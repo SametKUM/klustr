@@ -328,7 +328,7 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 		return cur, result, err
 	}
 
-	patch, err := resourceYAMLPatch(shown, obj)
+	patch, err := resourceYAMLPatch(shown, obj, cur)
 	if err != nil {
 		return nil, nil, err
 	}
