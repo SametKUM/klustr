@@ -341,6 +341,9 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 	if cur == nil {
 		// A create cannot overwrite a resource that appeared after the GET.
 		result, err = ri.Create(ctx, obj, metav1.CreateOptions{FieldManager: "klustr", DryRun: dryRun})
+		if apierrors.IsAlreadyExists(err) {
+			return nil, nil, errYAMLReviewChanged
+		}
 		return nil, result, err
 	}
 	if !sameObject(shown, obj) {
@@ -353,6 +356,9 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 		force := true
 		result, err = ri.Patch(ctx, obj.GetName(), types.ApplyPatchType, data,
 			metav1.PatchOptions{FieldManager: "klustr", Force: &force, DryRun: dryRun})
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			return nil, nil, errYAMLReviewChanged
+		}
 		return cur, result, err
 	}
 
@@ -362,6 +368,9 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 	}
 	result, err = ri.Patch(ctx, obj.GetName(), types.JSONPatchType, patch,
 		metav1.PatchOptions{FieldManager: "klustr", DryRun: dryRun})
+	if err != nil {
+		err = yamlPatchError(ctx, ri, cur, err)
+	}
 	return cur, result, err
 }
 

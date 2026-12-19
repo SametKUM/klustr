@@ -2,10 +2,12 @@ package kube
 
 import (
 	"context"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -239,11 +241,32 @@ func TestSaveResourceYAMLGuardsVersionBetweenGetAndPatch(t *testing.T) {
 		newer.SetResourceVersion("8")
 		return false, nil, dyn.Tracker().Update(action.GetResource(), newer, "apps")
 	})
-	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(testSecret(), original)); err == nil {
-		t.Fatal("stale patch succeeded")
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited, yamlReviewID(testSecret(), original)); err != errYAMLReviewChanged {
+		t.Fatalf("expected a review prompt after the failed version test, got %v", err)
 	}
 	if got := getTestSecret(t, dyn); got.GetResourceVersion() != "8" || !reflect.DeepEqual(got.Object["data"], testSecret().Object["data"]) {
 		t.Fatal("expected the newer version to remain untouched")
+	}
+}
+
+func TestYAMLPatchGenericInvalidResponse(t *testing.T) {
+	invalid := apierrors.NewGenericServerResponse(http.StatusUnprocessableEntity, "", schema.GroupResource{}, "", "", 0, false)
+	for _, tc := range []struct {
+		name, version string
+		want          error
+	}{
+		{"version changed", "8", errYAMLReviewChanged},
+		{"validation error", "7", invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := testSecret()
+			current.SetResourceVersion(tc.version)
+			_, dyn := newSaveTestManager(t, current)
+			ri := dyn.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace("apps")
+			if err := yamlPatchError(context.Background(), ri, testSecret(), invalid); err != tc.want {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
 

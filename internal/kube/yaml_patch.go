@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,11 @@ import (
 	"slices"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kubejson "k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/client-go/dynamic"
 	"sigs.k8s.io/yaml"
 )
 
@@ -68,6 +72,27 @@ func checkYAMLReview(live *unstructured.Unstructured, reviewed string) error {
 		return errYAMLReviewChanged
 	}
 	return nil
+}
+
+func yamlPatchError(ctx context.Context, ri dynamic.ResourceInterface, live *unstructured.Unstructured, err error) error {
+	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) ||
+		strings.Contains(err.Error(), "testing value /metadata/resourceVersion failed") {
+		return errYAMLReviewChanged
+	}
+	// The API server can turn a failed JSON Patch test into a generic 422
+	// without the failed path. Keep field validation errors intact.
+	if apierrors.IsInvalid(err) {
+		if status, ok := errors.AsType[*apierrors.StatusError](err); ok {
+			if details := status.Status().Details; details != nil && len(details.Causes) > 0 {
+				return err
+			}
+		}
+		current, getErr := ri.Get(ctx, live.GetName(), metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) || (getErr == nil && current.GetResourceVersion() != live.GetResourceVersion()) {
+			return errYAMLReviewChanged
+		}
+	}
+	return err
 }
 
 var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
