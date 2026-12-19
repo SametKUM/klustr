@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	jsonpatch "gopkg.in/evanphx/json-patch.v4"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -290,19 +289,18 @@ func (m *ClientManager) DryRunSaveResourceYAML(ctx context.Context, contextName,
 	}, nil
 }
 
-// saveResourceYAML sends an existing object a merge patch of the user's own
-// edit, as kubectl edit does. A server-side apply only drops fields klustr
-// solely owns, so deleted keys written by others would survive.
+// A server-side apply only drops fields klustr solely owns. For edits to the
+// same object, patch just the fields the user changed in the YAML tab.
 func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, original, edited string, dryRun []string) (cur, result *unstructured.Unstructured, err error) {
-	obj := &unstructured.Unstructured{}
-	if err := yaml.Unmarshal([]byte(edited), &obj.Object); err != nil {
+	shown, err := decodeResourceYAML(original)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid original YAML: %w", err)
+	}
+	obj, err := decodeResourceYAML(edited)
+	if err != nil {
 		return nil, nil, fmt.Errorf("invalid YAML: %w", err)
 	}
-	gvk := obj.GroupVersionKind()
-	if gvk.Kind == "" {
-		return nil, nil, fmt.Errorf("YAML missing kind")
-	}
-	gvr, err := m.resolveGVK(contextName, gvk)
+	gvr, err := m.resolveGVK(contextName, obj.GroupVersionKind())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -310,11 +308,6 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 	if err != nil {
 		return nil, nil, err
 	}
-	data, err := yaml.YAMLToJSON([]byte(edited))
-	if err != nil {
-		return nil, nil, fmt.Errorf("yaml→json: %w", err)
-	}
-
 	ri := resourceFor(dyn, gvr, obj.GetNamespace())
 	cur, err = ri.Get(ctx, obj.GetName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -323,24 +316,23 @@ func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, origi
 		return nil, nil, err
 	}
 
-	shown := &unstructured.Unstructured{}
-	origJSON, parseErr := yaml.YAMLToJSON([]byte(original))
-	if parseErr == nil {
-		parseErr = shown.UnmarshalJSON(origJSON)
-	}
-	if cur == nil || parseErr != nil || !sameObject(shown, obj) {
+	if cur == nil || !sameObject(shown, obj) {
 		// Nothing to diff against: a new object or a retargeted draft.
+		data, err := obj.MarshalJSON()
+		if err != nil {
+			return nil, nil, err
+		}
 		force := true
 		result, err = ri.Patch(ctx, obj.GetName(), types.ApplyPatchType, data,
 			metav1.PatchOptions{FieldManager: "klustr", Force: &force, DryRun: dryRun})
 		return cur, result, err
 	}
 
-	patch, err := jsonpatch.CreateMergePatch(origJSON, data)
+	patch, err := resourceYAMLPatch(shown, obj)
 	if err != nil {
 		return nil, nil, err
 	}
-	result, err = ri.Patch(ctx, obj.GetName(), types.MergePatchType, patch,
+	result, err = ri.Patch(ctx, obj.GetName(), types.JSONPatchType, patch,
 		metav1.PatchOptions{FieldManager: "klustr", DryRun: dryRun})
 	return cur, result, err
 }

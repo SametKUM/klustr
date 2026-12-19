@@ -11,7 +11,67 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
+
+func TestSaveResourceYAMLCRDValues(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "counters"}
+	crds := []fakeCRD{{gvr: gvr, kind: "Counter"}}
+	const manifest = "apiVersion: example.io/v1\nkind: Counter\nmetadata: {name: demo}\nspec: "
+	for _, tc := range []struct {
+		name, before, after string
+		present             bool
+	}{
+		{"set null", "{offset: 1}", "{offset: null}", true},
+		{"add null", "{}", "{offset: null}", true},
+		{"remove null", "{offset: null}", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, dyn := fakeCRDManager(t, crds, mustUnstructured(t, manifest+tc.before))
+			ctx := context.Background()
+			if err := m.SaveResourceYAML(ctx, "ctx", manifest+tc.before, manifest+tc.after); err != nil {
+				t.Fatal(err)
+			}
+			got, err := dyn.Resource(gvr).Get(ctx, "demo", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, present, err := unstructured.NestedFieldNoCopy(got.Object, "spec", "offset")
+			if err != nil || present != tc.present || value != nil {
+				t.Fatalf("offset = %v, present = %t, err = %v", value, present, err)
+			}
+		})
+	}
+
+	t.Run("large integer", func(t *testing.T) {
+		const original = manifest + "{offset: 9007199254740992}"
+		const edited = manifest + "{offset: 9007199254740993}"
+		m, dyn := fakeCRDManager(t, crds, mustUnstructured(t, original))
+		if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err != nil {
+			t.Fatal(err)
+		}
+		// Check the wire representation before the fake client decodes numbers.
+		actions := dyn.Actions()
+		patch := actions[len(actions)-1].(clienttesting.PatchAction).GetPatch()
+		if !strings.Contains(string(patch), `"value":9007199254740993`) {
+			t.Fatalf("patch lost integer precision: %s", patch)
+		}
+	})
+}
+
+func TestSaveResourceYAMLEscapesPaths(t *testing.T) {
+	obj := testSecret()
+	obj.SetAnnotations(map[string]string{"example.io/key": "old"})
+	m, dyn := newSaveTestManager(t, obj)
+	original := shownYAML(t, obj)
+	edited := strings.Replace(original, "example.io/key: old", "example.io/key: new", 1)
+	if err := m.SaveResourceYAML(context.Background(), "ctx", original, edited); err != nil {
+		t.Fatal(err)
+	}
+	if got := getTestSecret(t, dyn).GetAnnotations()["example.io/key"]; got != "new" {
+		t.Fatalf("annotation = %q, want new", got)
+	}
+}
 
 // A deleted key goes away; fields the tab hides stay.
 func TestSaveResourceYAMLRemovesDeletedKey(t *testing.T) {
