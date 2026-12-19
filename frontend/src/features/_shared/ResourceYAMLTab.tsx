@@ -60,19 +60,21 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
   const [refreshing, setRefreshing] = useState(false)
   const [stale, setStale] = useState(false)
   const [diffOpen, setDiffOpen] = useState(false)
+  const [latest, setLatest] = useState<string | null>(null)
   const requestRef = useRef(0)
   const gvrGroup = gvr?.group ?? ''
   const gvrVersion = gvr?.version ?? ''
   const gvrResource = gvr?.resource
   const changeKind = gvrResource ? `cr:${gvrGroup}/${gvrResource}` : kind
 
-  const loadYAML = useCallback(async (refresh: boolean) => {
+  const loadYAML = useCallback(async (mode: 'load' | 'refresh' | 'compare') => {
     if (!contextName) return
     const request = ++requestRef.current
-    if (refresh) {
+    if (mode !== 'load') {
       setRefreshing(true)
       setRefreshError(null)
     } else {
+      setLatest(null)
       setLoaded(false)
       setLoadError(null)
       setRefreshError(null)
@@ -85,13 +87,20 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
     try {
       const yaml = await fetcher
       if (request !== requestRef.current) return
+      if (mode === 'compare') {
+        // Changing the baseline alone would turn unrelated live updates into
+        // deletions in the old draft. Keep both until the user merges them.
+        setLatest(yaml)
+        setStale(false)
+        return
+      }
       setSource(yaml)
       setDraft(yaml)
       setLoaded(true)
       setStale(false)
     } catch (e: unknown) {
       if (request !== requestRef.current) return
-      if (refresh) {
+      if (mode !== 'load') {
         setRefreshError(String(e))
       } else {
         setLoadError(String(e))
@@ -104,7 +113,7 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Resource identity starts a fresh remote YAML lifecycle.
-    void loadYAML(false)
+    void loadYAML('load')
     return () => {
       requestRef.current += 1
     }
@@ -122,14 +131,15 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
   const dryRun = useMutation({
     mutationFn: async (): Promise<MutationDiff> => {
       if (!contextName) throw new Error('no context')
-      return api.dryRunApplyResourceYAML(contextName, draft)
+      return api.dryRunSaveResourceYAML(contextName, source, draft)
     },
   })
 
   const apply = useMutation({
     mutationFn: async () => {
       if (!contextName) throw new Error('no context')
-      await api.applyResourceYAML(contextName, draft)
+      if (!dryRun.data) throw new Error('Review the changes before applying')
+      await api.saveResourceYAML(contextName, source, draft, dryRun.data.reviewID)
     },
     onSuccess: () => {
       toast.success(`Applied ${kind.toLowerCase()}/${name}`)
@@ -146,10 +156,19 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
     dryRun.mutate()
   }
 
+  const compareLatest = () => {
+    setDiffOpen(false)
+    apply.reset()
+    dryRun.reset()
+    void loadYAML('compare')
+  }
+
   const discardRequest = useUIStore((s) => s.detailDiscardRequest)
   const [handledDiscard, setHandledDiscard] = useState(discardRequest)
   if (handledDiscard !== discardRequest) {
     setHandledDiscard(discardRequest)
+    setLatest(null)
+    setDiffOpen(false)
     setDraft(source)
     setEditing(false)
   }
@@ -187,9 +206,9 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
           type="button"
           size="xs"
           variant="outline"
-          onClick={() => void loadYAML(true)}
-          disabled={!loaded || !!loadError || editing || dirty || refreshing}
-          title={editing ? 'Finish or cancel editing before refreshing' : 'Refresh YAML'}
+          onClick={() => editing && dirty ? compareLatest() : void loadYAML('refresh')}
+          disabled={!loaded || !!loadError || refreshing || apply.isPending || dryRun.isPending}
+          title={editing && dirty ? 'Compare your draft with the latest YAML' : 'Refresh YAML'}
         >
           <RefreshCw className={`size-3 ${refreshing ? 'animate-spin' : ''}`} />
           {refreshing ? 'Refreshing…' : 'Refresh'}
@@ -205,7 +224,7 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
                 setEditing(false)
                 apply.reset()
               }}
-              disabled={apply.isPending}
+              disabled={apply.isPending || refreshing}
             >
               Cancel
             </Button>
@@ -214,7 +233,7 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
               size="xs"
               variant="outline"
               onClick={formatDraft}
-              disabled={apply.isPending}
+              disabled={apply.isPending || refreshing}
             >
               Format
             </Button>
@@ -222,7 +241,7 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
               type="button"
               size="xs"
               onClick={openReview}
-              disabled={!dirty || apply.isPending}
+              disabled={!dirty || apply.isPending || refreshing}
             >
               Review & apply
             </Button>
@@ -232,8 +251,11 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
             type="button"
             size="xs"
             variant="outline"
-            onClick={() => setEditing(true)}
-            disabled={!loaded || !!loadError || readOnly || stale}
+            onClick={() => {
+              setLatest(null)
+              setEditing(true)
+            }}
+            disabled={!loaded || !!loadError || readOnly || stale || refreshing}
             title={
               readOnly
                 ? 'Read-only mode — editing is disabled'
@@ -260,8 +282,8 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
       {stale && (
         <div className="border-b border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300">
           Resource changed in the cluster.{' '}
-          {editing
-            ? 'Finish or cancel your edits, then refresh to load the latest YAML.'
+          {editing && dirty
+            ? 'Refresh to compare the latest YAML with your draft.'
             : 'Refresh to load the latest YAML.'}
         </div>
       )}
@@ -291,7 +313,7 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
               onChange={(v) => setDraft(v ?? '')}
               theme={theme === 'dark' ? 'vs-dark' : 'vs-light'}
               options={{
-                readOnly: !editing,
+                readOnly: !editing || refreshing,
                 minimap: { enabled: false },
                 lineNumbers: 'on',
                 scrollBeyondLastLine: false,
@@ -307,6 +329,21 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
           )}
         </Suspense>
       </div>
+      {editing && latest !== null && (
+        <YAMLMergeDialog
+          draft={draft}
+          latest={latest}
+          onCancel={() => {
+            if (latest !== source) setStale(true)
+            setLatest(null)
+          }}
+          onMerge={(merged) => {
+            setSource(latest)
+            setDraft(merged)
+            setLatest(null)
+          }}
+        />
+      )}
       <Dialog
         open={diffOpen}
         onOpenChange={(o) => !apply.isPending && !dryRun.isPending && setDiffOpen(o)}
@@ -322,8 +359,8 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
               )}
             </DialogTitle>
             <DialogDescription>
-              Server-side dry-run: the live object (left) vs what the server predicts after
-              defaulting and admission (right). Nothing is written until you click Apply.
+              The live object is on the left and the server preview is on the right.
+              Nothing is written until you click Apply.
             </DialogDescription>
           </DialogHeader>
           <GitOpsRevertWarning managers={managers} className="border-b px-6 py-2" />
@@ -336,29 +373,12 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
             )}
             {dryRun.isError && (
               <div className="flex h-full items-center justify-center p-6 text-center text-xs text-muted-foreground">
-                The server rejected this change during dry-run — see the error below.
+                Could not preview the changes. See the error below.
               </div>
             )}
             <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-muted-foreground">Loading diff…</div>}>
               {dryRun.data && (
-                <DiffEditor
-                  height="100%"
-                  language="yaml"
-                  original={dryRun.data.before}
-                  modified={dryRun.data.after}
-                  theme={theme === 'dark' ? 'vs-dark' : 'vs-light'}
-                  options={{
-                    readOnly: true,
-                    renderSideBySide: true,
-                    minimap: { enabled: false },
-                    lineNumbers: 'on',
-                    scrollBeyondLastLine: false,
-                    fontSize: 12,
-                    fontFamily:
-                      '"JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
-                    automaticLayout: true,
-                  }}
-                />
+                <YAMLDiff original={dryRun.data.before} modified={dryRun.data.after} />
               )}
             </Suspense>
           </div>
@@ -386,16 +406,102 @@ export function ResourceYAMLTab({ contextName, kind, namespace, name, gvr }: Pro
             >
               Cancel
             </Button>
-            <Button
-              type="button"
-              onClick={() => apply.mutate()}
-              disabled={apply.isPending || dryRun.isPending || !dryRun.data}
-            >
-              {apply.isPending ? 'Applying…' : 'Apply'}
-            </Button>
+            {reviewError != null && (
+              <Button type="button" variant="outline" onClick={compareLatest}>Compare latest</Button>
+            )}
+            {reviewError != null ? (
+              <Button type="button" onClick={openReview}>Review again</Button>
+            ) : (
+              <Button
+                type="button"
+                onClick={() => apply.mutate()}
+                disabled={apply.isPending || dryRun.isPending || !dryRun.data}
+              >
+                {apply.isPending ? 'Applying…' : 'Apply'}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
+  )
+}
+
+function YAMLMergeDialog({ draft, latest, onCancel, onMerge }: {
+  draft: string
+  latest: string
+  onCancel: () => void
+  onMerge: (merged: string) => void
+}) {
+  const [merged, setMerged] = useState(latest)
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) onCancel() }}>
+      <DialogContent className="flex h-[80vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-5xl">
+        <DialogHeader className="border-b border-border px-6 py-4">
+          <DialogTitle>Compare with latest YAML</DialogTitle>
+          <DialogDescription>
+            Your draft is on the left. Copy the changes you want to keep into the latest YAML
+            on the right. You can review the merged draft before applying it.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="min-h-0 flex-1">
+          <Suspense fallback={<Spinner />}>
+            <YAMLDiff original={draft} modified={latest} onEdit={setMerged} />
+          </Suspense>
+        </div>
+        <DialogFooter className="mx-0 mb-0 border-t border-border px-6 py-3">
+          <Button type="button" variant="outline" onClick={onCancel}>Back to draft</Button>
+          <Button type="button" disabled={merged === latest} onClick={() => onMerge(merged)}>
+            Use merged draft
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function YAMLDiff({ original, modified, onEdit }: {
+  original: string
+  modified: string
+  onEdit?: (value: string) => void
+}) {
+  const theme = useThemeMode()
+  return (
+    <DiffEditor
+      height="100%"
+      language="yaml"
+      original={original}
+      modified={modified}
+      theme={theme === 'dark' ? 'vs-dark' : 'vs-light'}
+      options={{
+        originalEditable: false,
+        readOnly: !onEdit,
+        renderSideBySide: true,
+        useInlineViewWhenSpaceIsLimited: false,
+        minimap: { enabled: false },
+        scrollBeyondLastLine: false,
+        fontSize: 12,
+        fontFamily:
+          '"JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+        automaticLayout: true,
+      }}
+      keepCurrentOriginalModel
+      keepCurrentModifiedModel
+      onMount={(editor) => {
+        const models = editor.getModel()
+        const right = editor.getModifiedEditor()
+        const subscription = onEdit && right.onDidChangeModelContent(() => onEdit(right.getValue()))
+        // The React wrapper normally disposes both models while they are
+        // still attached. Monaco requires the diff editor to detach first.
+        editor.onDidDispose(() => {
+          subscription?.dispose()
+          queueMicrotask(() => {
+            models?.original.dispose()
+            models?.modified.dispose()
+          })
+        })
+      }}
+    />
   )
 }

@@ -190,15 +190,21 @@ func (m *ClientManager) GetResourceYAML(ctx context.Context, contextName, kind, 
 	return string(data), nil
 }
 
+var hiddenYAMLFields = [][]string{
+	{"metadata", "managedFields"},
+	{"metadata", "creationTimestamp"},
+	{"metadata", "generation"},
+	{"metadata", "resourceVersion"},
+	{"metadata", "uid"},
+	{"metadata", "selfLink"},
+	{"metadata", "ownerReferences"},
+	{"status"},
+}
+
 func sanitizeForYAML(obj *unstructured.Unstructured) {
-	unstructured.RemoveNestedField(obj.Object, "metadata", "managedFields")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "creationTimestamp")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "generation")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "resourceVersion")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "uid")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "selfLink")
-	unstructured.RemoveNestedField(obj.Object, "metadata", "ownerReferences")
-	unstructured.RemoveNestedField(obj.Object, "status")
+	for _, path := range hiddenYAMLFields {
+		unstructured.RemoveNestedField(obj.Object, path...)
+	}
 }
 
 func (m *ClientManager) ApplyResourceYAML(ctx context.Context, contextName, yamlBody string) error {
@@ -242,77 +248,135 @@ func (m *ClientManager) ApplyResourceYAML(ctx context.Context, contextName, yaml
 // object ("" on create); After comes from a server-side dry-run, so
 // defaulting and mutating webhooks are already reflected.
 type MutationDiff struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	Action string `json:"action"`
-	Before string `json:"before"`
-	After  string `json:"after"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	Action   string `json:"action"`
+	Before   string `json:"before"`
+	After    string `json:"after"`
+	ReviewID string `json:"reviewID"`
 }
 
-// DryRunApplyResourceYAML runs the same server-side apply as
-// ApplyResourceYAML but with DryRun=All, returning the live object and the
-// server-predicted result so the UI can diff them before the user commits.
-func (m *ClientManager) DryRunApplyResourceYAML(ctx context.Context, contextName, yamlBody string) (*MutationDiff, error) {
-	obj := &unstructured.Unstructured{}
-	if err := yaml.Unmarshal([]byte(yamlBody), &obj.Object); err != nil {
-		return nil, fmt.Errorf("invalid YAML: %w", err)
+// SaveResourceYAML requires the same object and visible fields as the preview.
+// An empty review ID means the user reviewed a creation.
+func (m *ClientManager) SaveResourceYAML(ctx context.Context, contextName, original, edited, reviewID string) error {
+	if err := m.assertWritable(contextName); err != nil {
+		return err
 	}
-	gvk := obj.GroupVersionKind()
-	if gvk.Kind == "" {
-		return nil, fmt.Errorf("YAML missing kind")
-	}
-	gvr, err := m.resolveGVK(contextName, gvk)
+	_, _, err := m.saveResourceYAML(ctx, contextName, original, edited, &reviewID)
+	return err
+}
+
+// DryRunSaveResourceYAML runs the same save as SaveResourceYAML but with
+// DryRun=All, returning the live object and the server-predicted result so
+// the UI can diff them before the user commits.
+func (m *ClientManager) DryRunSaveResourceYAML(ctx context.Context, contextName, original, edited string) (*MutationDiff, error) {
+	cur, predicted, err := m.saveResourceYAML(ctx, contextName, original, edited, nil)
 	if err != nil {
 		return nil, err
 	}
-	dyn, err := m.dynamicClient(contextName)
-	if err != nil {
-		return nil, err
-	}
-	data, err := yaml.YAMLToJSON([]byte(yamlBody))
-	if err != nil {
-		return nil, fmt.Errorf("yaml→json: %w", err)
-	}
 
-	ri := resourceFor(dyn, gvr, obj.GetNamespace())
-
-	before := ""
+	var before, reviewID string
 	action := "create"
-	if cur, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err == nil {
+	if cur != nil {
 		action = "update"
 		if before, err = sanitizedYAML(cur); err != nil {
 			return nil, err
 		}
-	} else if !apierrors.IsNotFound(err) {
-		return nil, err
-	}
-
-	force := true
-	predicted, err := ri.Patch(
-		ctx,
-		obj.GetName(),
-		types.ApplyPatchType,
-		data,
-		metav1.PatchOptions{
-			FieldManager: "klustr",
-			Force:        &force,
-			DryRun:       []string{metav1.DryRunAll},
-		},
-	)
-	if err != nil {
-		return nil, err
+		reviewID = yamlReviewID(cur, before)
 	}
 	after, err := sanitizedYAML(predicted)
 	if err != nil {
 		return nil, err
 	}
 	return &MutationDiff{
-		Kind:   gvk.Kind,
-		Name:   obj.GetName(),
-		Action: action,
-		Before: before,
-		After:  after,
+		Kind:     predicted.GetKind(),
+		Name:     predicted.GetName(),
+		Action:   action,
+		Before:   before,
+		After:    after,
+		ReviewID: reviewID,
 	}, nil
+}
+
+// A server-side apply only drops fields klustr solely owns. For edits to the
+// same object, patch just the fields the user changed in the YAML tab.
+func (m *ClientManager) saveResourceYAML(ctx context.Context, contextName, original, edited string, reviewID *string) (cur, result *unstructured.Unstructured, err error) {
+	shown, err := decodeResourceYAML(original)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid original YAML: %w", err)
+	}
+	obj, err := decodeResourceYAML(edited)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid YAML: %w", err)
+	}
+	if err := validateYAMLDraft(obj); err != nil {
+		return nil, nil, err
+	}
+	gvr, err := m.resolveGVK(contextName, obj.GroupVersionKind())
+	if err != nil {
+		return nil, nil, err
+	}
+	dyn, err := m.dynamicClient(contextName)
+	if err != nil {
+		return nil, nil, err
+	}
+	ri := resourceFor(dyn, gvr, obj.GetNamespace())
+	cur, err = ri.Get(ctx, obj.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		cur = nil
+	} else if err != nil {
+		return nil, nil, err
+	}
+
+	if cur != nil && cur.GetResourceVersion() == "" {
+		return nil, nil, fmt.Errorf("live resource is missing metadata.resourceVersion")
+	}
+	var dryRun []string
+	if reviewID == nil {
+		dryRun = []string{metav1.DryRunAll}
+	} else if err := checkYAMLReview(cur, *reviewID); err != nil {
+		return nil, nil, err
+	}
+
+	if cur == nil {
+		// A create cannot overwrite a resource that appeared after the GET.
+		result, err = ri.Create(ctx, obj, metav1.CreateOptions{FieldManager: "klustr", DryRun: dryRun})
+		if apierrors.IsAlreadyExists(err) {
+			return nil, nil, errYAMLReviewChanged
+		}
+		return nil, result, err
+	}
+	if !sameObject(shown, obj) {
+		// A retargeted draft has no original YAML for this destination.
+		obj.SetResourceVersion(cur.GetResourceVersion())
+		data, err := obj.MarshalJSON()
+		if err != nil {
+			return nil, nil, err
+		}
+		force := true
+		result, err = ri.Patch(ctx, obj.GetName(), types.ApplyPatchType, data,
+			metav1.PatchOptions{FieldManager: "klustr", Force: &force, DryRun: dryRun})
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			return nil, nil, errYAMLReviewChanged
+		}
+		return cur, result, err
+	}
+
+	patch, err := resourceYAMLPatch(shown, obj, cur)
+	if err != nil {
+		return nil, nil, err
+	}
+	result, err = ri.Patch(ctx, obj.GetName(), types.JSONPatchType, patch,
+		metav1.PatchOptions{FieldManager: "klustr", DryRun: dryRun})
+	if err != nil {
+		err = yamlPatchError(ctx, ri, cur, err)
+	}
+	return cur, result, err
+}
+
+func sameObject(a, b *unstructured.Unstructured) bool {
+	return a.GetAPIVersion() == b.GetAPIVersion() && a.GetKind() == b.GetKind() &&
+		a.GetNamespace() == b.GetNamespace() && a.GetName() == b.GetName()
 }
 
 func sanitizedYAML(obj *unstructured.Unstructured) (string, error) {
