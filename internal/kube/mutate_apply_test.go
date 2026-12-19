@@ -14,6 +14,24 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 )
 
+func TestResourceYAMLDecodeErrorsExcludeDraft(t *testing.T) {
+	const marker = "private-test-marker"
+	const body = "apiVersion: v1\nmetadata: {name: demo}\nstringData: {key: " + marker + "}\n"
+	valid := body + "kind: Secret\n"
+	m, dyn := newSaveTestManager(t)
+	for _, invalid := range []string{body, body + "kind: 5\n", body + "kind: [", "[" + marker + "]", "!!binary " + marker} {
+		for _, pair := range [][2]string{{invalid, valid}, {valid, invalid}} {
+			_, err := m.DryRunSaveResourceYAML(context.Background(), "ctx", pair[0], pair[1])
+			if err == nil || strings.Contains(err.Error(), marker) {
+				t.Fatal("expected a decode error without any draft content")
+			}
+		}
+	}
+	if len(dyn.Actions()) != 0 {
+		t.Fatal("invalid YAML reached the API")
+	}
+}
+
 func TestSaveResourceYAMLCRDValues(t *testing.T) {
 	gvr := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "counters"}
 	crds := []fakeCRD{{gvr: gvr, kind: "Counter"}}

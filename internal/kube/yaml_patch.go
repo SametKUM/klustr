@@ -9,18 +9,23 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kubejson "k8s.io/apimachinery/pkg/util/json"
 	"sigs.k8s.io/yaml"
 )
 
 func decodeResourceYAML(body string) (*unstructured.Unstructured, error) {
+	// Wails logs binding errors. Decoder errors (including the missing-kind
+	// error from Unstructured.UnmarshalJSON) can quote the entire Secret.
 	data, err := yaml.YAMLToJSON([]byte(body))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("check the YAML syntax")
 	}
-	// Unstructured preserves int64 values that a generic JSON decode rounds.
 	obj := &unstructured.Unstructured{}
-	if err := obj.UnmarshalJSON(data); err != nil {
-		return nil, err
+	if err := kubejson.Unmarshal(data, &obj.Object); err != nil || obj.Object == nil {
+		return nil, fmt.Errorf("expected a Kubernetes object")
+	}
+	if obj.GetKind() == "" {
+		return nil, fmt.Errorf("kind must be a non-empty string")
 	}
 	return obj, nil
 }
