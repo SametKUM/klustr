@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -125,6 +126,9 @@ type serviceHarness struct {
 	info    PortForwardInfo
 	url     string
 	targets []forwardTarget
+	// deleted Pods are gone for good; others missing from targets are unready.
+	deleted []string
+	source  forwardSource
 }
 
 // Substitute only the Kubernetes tunnel. Requests traverse the real local listener and proxy.
@@ -175,7 +179,9 @@ func startServiceHarness(t *testing.T, mode string, tls bool) *serviceHarness {
 			}, nil
 		}
 	}
-	info, err := h.m.pf.startService(PortForwardInfo{Context: "ctx", Namespace: "apps", ServiceName: "web", Mode: mode, Protocol: scheme, RemotePort: 80}, resolve, build)
+	alive := func(target forwardTarget) bool { return !slices.Contains(h.deleted, target.name) }
+	h.source = forwardSource{resolve: resolve, alive: alive, build: build}
+	info, err := h.m.pf.startService(PortForwardInfo{Context: "ctx", Namespace: "apps", ServiceName: "web", Mode: mode, Protocol: scheme, RemotePort: 80}, h.source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,6 +468,39 @@ func TestServiceForwardTransientAccept(t *testing.T) {
 	if err := r.serve(l); !errors.Is(err, net.ErrClosed) || l.attempts != 2 {
 		t.Fatalf("listener terminated after transient error: %v", err)
 	}
+}
+
+func TestServiceForwardSingleReplacesDeletedPod(t *testing.T) {
+	h := startServiceHarness(t, forwardSingle, false)
+	all := h.targets
+	step := func(targets []forwardTarget, status, pod string) {
+		t.Helper()
+		h.targets = targets
+		h.m.pf.refreshServices("ctx", "", nil)
+		if info := h.m.pf.list()[0]; info.Status != status || info.PodName != pod || info.LocalPort != h.info.LocalPort {
+			t.Fatalf("got %s on %s, want %s on %s", info.Status, info.PodName, status, pod)
+		}
+	}
+	step(all[1:], "waiting", "a")
+	step(all, "ready", "a")
+
+	// The only replica goes away before its replacement is ready.
+	h.deleted = []string{"a"}
+	step(nil, "waiting", "a")
+	step(all[1:2], "ready", "b")
+	h.client.CloseIdleConnections()
+	h.check(t, "", "b")
+
+	// Deleted after it had already turned unready.
+	step(all[2:], "waiting", "b")
+	h.deleted = []string{"a", "b"}
+	step(all[2:], "ready", "c")
+
+	// A StatefulSet Pod returns under the same name with a new UID.
+	h.deleted = []string{"a", "b", "c"}
+	step([]forwardTarget{{name: "c", uid: "new", port: 8080}}, "ready", "c")
+	h.client.CloseIdleConnections()
+	h.check(t, "", "c")
 }
 
 func TestServiceForwardSingle(t *testing.T) {

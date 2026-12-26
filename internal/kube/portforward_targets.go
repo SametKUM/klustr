@@ -7,9 +7,11 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	corelisters "k8s.io/client-go/listers/core/v1"
 )
 
 var errForwardSync = errors.New("waiting for Services and Pods to sync")
@@ -55,14 +57,12 @@ func (m *ClientManager) forwardPorts(contextName, namespace, name string) ([]for
 	if sf == nil {
 		return nil, errKindNoAccess("Service")
 	}
-	pf := w.factoryFor("Pod")
-	if pf == nil {
-		return nil, errKindNoAccess("Pod")
+	pods, err := m.forwardPods(contextName)
+	if err != nil {
+		return nil, err
 	}
-	services, pods := sf.Core().V1().Services(), pf.Core().V1().Pods()
-	// A replacement watcher starts with empty caches. Its post-sync touches
-	// will refresh the route again, even when the initial LIST is empty.
-	if !services.Informer().HasSynced() || !pods.Informer().HasSynced() {
+	services := sf.Core().V1().Services()
+	if !services.Informer().HasSynced() {
 		return nil, errForwardSync
 	}
 	svc, err := services.Lister().Services(namespace).Get(name)
@@ -72,11 +72,105 @@ func (m *ClientManager) forwardPorts(contextName, namespace, name string) ([]for
 	if len(svc.Spec.Selector) == 0 || svc.Spec.Type == corev1.ServiceTypeExternalName {
 		return nil, fmt.Errorf("cannot forward a Service without a Pod selector")
 	}
-	matches, err := pods.Lister().Pods(namespace).List(labels.SelectorFromSet(svc.Spec.Selector))
+	matches, err := pods.Pods(namespace).List(labels.SelectorFromSet(svc.Spec.Selector))
 	if err != nil {
 		return nil, err
 	}
 	return resolveForwardPorts(svc, matches)
+}
+
+// forwardPods returns the context's Pod lister once its cache is filled. A
+// replacement watcher starts with empty caches; its post-sync touches refresh
+// the route again, even when the initial LIST is empty.
+func (m *ClientManager) forwardPods(contextName string) (corelisters.PodLister, error) {
+	w, ok := m.watcher(contextName)
+	if !ok {
+		return nil, fmt.Errorf("no active watch for context %q", contextName)
+	}
+	f := w.factoryFor("Pod")
+	if f == nil {
+		return nil, errKindNoAccess("Pod")
+	}
+	pods := f.Core().V1().Pods()
+	if !pods.Informer().HasSynced() {
+		return nil, errForwardSync
+	}
+	return pods.Lister(), nil
+}
+
+// podAlive reports whether the exact Pod still exists and can turn ready
+// again. Without a filled cache the answer is unknown and counts as alive.
+func (m *ClientManager) podAlive(contextName, namespace string, target forwardTarget) bool {
+	pods, err := m.forwardPods(contextName)
+	if err != nil {
+		return true
+	}
+	pod, err := pods.Pods(namespace).Get(target.name)
+	return err == nil && pod.UID == target.uid && pod.DeletionTimestamp == nil &&
+		pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed
+}
+
+// forwardOwner names what a pinned Pod forward follows. ReplicaSet and
+// DaemonSet Pods come back under a new name, so the workload is the stable
+// part. Any other Pod returns under its own name, if at all, and a StatefulSet
+// replica must not be swapped for a sibling.
+func forwardOwner(pod *corev1.Pod) (kind, name string) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil {
+		return "Pod", pod.Name
+	}
+	switch ref.Kind {
+	case "DaemonSet":
+		return ref.Kind, ref.Name
+	case "ReplicaSet":
+		// Each rollout makes a new ReplicaSet, named after its parent plus the
+		// hash its Pods carry. Reading it here needs no ReplicaSet access.
+		for label, parent := range map[string]string{
+			"pod-template-hash":          "Deployment",
+			"rollouts-pod-template-hash": "Rollout",
+		} {
+			if hash := pod.Labels[label]; hash != "" {
+				if name, ok := strings.CutSuffix(ref.Name, "-"+hash); ok {
+					return parent, name
+				}
+			}
+		}
+		return ref.Kind, ref.Name
+	}
+	return "Pod", pod.Name
+}
+
+func (m *ClientManager) ownedForwardTargets(contextName, namespace, kind, name string, port uint16) ([]forwardTarget, error) {
+	lister, err := m.forwardPods(contextName)
+	if err != nil {
+		return nil, err
+	}
+	pods, err := lister.Pods(namespace).List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	targets := []forwardTarget{}
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		// A forward to one named Pod also serves for debugging an unready one.
+		if kind != "Pod" && !podReady(pod) {
+			continue
+		}
+		if ownerKind, owner := forwardOwner(pod); ownerKind == kind && owner == name {
+			targets = append(targets, forwardTarget{pod.Name, pod.UID, port})
+		}
+	}
+	if len(targets) == 0 {
+		state := "ready Pod for"
+		if kind == "Pod" {
+			state = "running"
+		}
+		return nil, fmt.Errorf("no %s %s/%s", state, strings.ToLower(kind), name)
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].name < targets[j].name })
+	return targets, nil
 }
 
 func resolveForwardPorts(svc *corev1.Service, pods []*corev1.Pod) ([]forwardPort, error) {

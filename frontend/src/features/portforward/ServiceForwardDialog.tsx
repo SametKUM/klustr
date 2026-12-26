@@ -10,6 +10,8 @@ import { deltaTouches, onKubeChange } from '@/lib/events'
 import { BrowserOpenURL } from '@/lib/runtime'
 import { usePortForwards } from '@/store/portForwards'
 import type { SelectedResource } from '@/store/ui'
+import { PinOption } from './PinOption'
+import { pinStarted } from './pinForward'
 import { forwardAddress, forwardURL, routes, routingMode, suggestLocalPort, type Route } from './serviceForward'
 
 type Props = {
@@ -32,6 +34,7 @@ export function ServiceForwardDialog({ contextName, resource, onOpenChange }: Pr
   const [local, setLocal] = useState<string>()
   const [mode, setMode] = useState<Route>('single')
   const [browse, setBrowse] = useState(true)
+  const [pin, setPin] = useState(false)
 
   useEffect(() => {
     if (!contextName) return
@@ -84,7 +87,8 @@ export function ServiceForwardDialog({ contextName, resource, onOpenChange }: Pr
   const start = useMutation({
     mutationFn: async () => {
       if (!contextName || error || !port?.ready || !valid) throw new Error('Select an available Service port.')
-      return api.startServicePortForward(contextName, namespace, name, Number(localPort), port.port, route, protocol)
+      const info = await api.startServicePortForward(contextName, namespace, name, Number(localPort), port.port, route, protocol)
+      return pin ? pinStarted(info) : info
     },
     onSuccess: (info) => {
       toast.success(`Forwarding ${forwardAddress(info)} → service/${name}:${info.remotePort}`)
@@ -180,6 +184,7 @@ export function ServiceForwardDialog({ contextName, resource, onOpenChange }: Pr
               <Checkbox checked={browse} onChange={(e) => setBrowse(e.target.checked)} />
               Open in browser after starting
             </label>}
+            <PinOption checked={pin} onChange={setPin} />
           </fieldset>
         )}
         {message && <div className="flex items-center justify-between gap-2">

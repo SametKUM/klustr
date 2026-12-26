@@ -25,12 +25,20 @@ const (
 	forwardPage       = "page"
 )
 
-type serviceForward struct {
-	ctx     context.Context
-	mode    string
+// forwardSource finds the Pods behind a forward and opens tunnels to them.
+type forwardSource struct {
 	resolve func() ([]forwardTarget, error)
-	build   func(forwardTarget) tunnelBuilder
-	notify  func()
+	// alive tells a Pod that is only unready, and may come back, from one that
+	// is gone for good.
+	alive func(forwardTarget) bool
+	build func(forwardTarget) tunnelBuilder
+}
+
+type serviceForward struct {
+	forwardSource
+	ctx    context.Context
+	mode   string
+	notify func()
 
 	refreshMu     sync.Mutex
 	mu            sync.Mutex
@@ -60,6 +68,11 @@ func (m *ClientManager) StartServicePortForward(contextName, namespace, name str
 	if mode == forwardPage && protocol != "http" {
 		return PortForwardInfo{}, errors.New("page rotation requires plain HTTP")
 	}
+	info := PortForwardInfo{Context: contextName, Namespace: namespace, ServiceName: name, LocalPort: localPort, RemotePort: servicePort, Mode: mode, Protocol: protocol}
+	return m.pf.startService(info, m.serviceSource(contextName, namespace, name, servicePort, protocol))
+}
+
+func (m *ClientManager) serviceSource(contextName, namespace, name string, servicePort uint16, protocol string) forwardSource {
 	resolve := func() ([]forwardTarget, error) {
 		ports, err := m.forwardPorts(contextName, namespace, name)
 		if err != nil {
@@ -79,36 +92,43 @@ func (m *ClientManager) StartServicePortForward(contextName, namespace, name str
 		}
 		return nil, fmt.Errorf("Service does not expose TCP port %d", servicePort)
 	}
-	build := func(target forwardTarget) tunnelBuilder {
-		return func(ctx context.Context, ready chan struct{}, fail context.CancelCauseFunc) (portForwarder, error) {
-			cs, err := m.Clientset(contextName)
-			if err != nil {
-				return nil, err
-			}
-			cfg, err := m.restConfig(contextName)
-			if err != nil {
-				return nil, err
-			}
-			dialer, err := newPortForwardDialer(ctx, cs, cfg, namespace, target.name)
-			if err != nil {
-				return nil, err
-			}
-			return newTunnelForwarder(ctx, dialer, target.port, ready, fail)
-		}
-	}
-	info := PortForwardInfo{Context: contextName, Namespace: namespace, ServiceName: name, LocalPort: localPort, RemotePort: servicePort, Mode: mode, Protocol: protocol}
-	return m.pf.startService(info, resolve, build)
+	return m.podSource(contextName, namespace, resolve)
 }
 
-func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwardTarget, error), build func(forwardTarget) tunnelBuilder) (PortForwardInfo, error) {
+func (m *ClientManager) podSource(contextName, namespace string, resolve func() ([]forwardTarget, error)) forwardSource {
+	return forwardSource{
+		resolve: resolve,
+		alive: func(target forwardTarget) bool {
+			return m.podAlive(contextName, namespace, target)
+		},
+		build: func(target forwardTarget) tunnelBuilder {
+			return func(ctx context.Context, ready chan struct{}, fail context.CancelCauseFunc) (portForwarder, error) {
+				cs, err := m.Clientset(contextName)
+				if err != nil {
+					return nil, err
+				}
+				cfg, err := m.restConfig(contextName)
+				if err != nil {
+					return nil, err
+				}
+				dialer, err := newPortForwardDialer(ctx, cs, cfg, namespace, target.name)
+				if err != nil {
+					return nil, err
+				}
+				return newTunnelForwarder(ctx, dialer, target.port, ready, fail)
+			}
+		},
+	}
+}
+
+func (mgr *pfManager) newRoute(info PortForwardInfo, source forwardSource) *pfSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	clients, disconnect := context.WithCancel(ctx)
 	route := &serviceForward{
-		ctx: ctx, mode: info.Mode, resolve: resolve, build: build, notify: mgr.notify,
+		forwardSource: source, ctx: ctx, mode: info.Mode, notify: mgr.notify,
 		tunnels: make(map[forwardTarget]*podTunnel), stats: make(map[forwardTarget]ForwardTargetInfo),
 		clients: clients, disconnect: disconnect,
 	}
-	info.ID = fmt.Sprintf("pf-%d", atomic.AddUint64(&mgr.counter, 1))
 	context.AfterFunc(ctx, func() {
 		route.mu.Lock()
 		defer route.mu.Unlock()
@@ -117,7 +137,13 @@ func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwa
 		}
 	})
 	info.Status = "starting"
-	sess := &pfSession{info: info, service: route, cancel: cancel}
+	return &pfSession{info: info, service: route, cancel: cancel}
+}
+
+func (mgr *pfManager) startService(info PortForwardInfo, source forwardSource) (PortForwardInfo, error) {
+	info.ID = fmt.Sprintf("pf-%d", atomic.AddUint64(&mgr.counter, 1))
+	sess := mgr.newRoute(info, source)
+	route := sess.service
 	mgr.mu.Lock()
 	mgr.sessions[info.ID] = sess
 	mgr.mu.Unlock()
@@ -130,7 +156,7 @@ func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwa
 
 	route.refresh()
 	// Verify RBAC and the transport before reporting success. Other tunnels open on demand.
-	first, err := route.pick(clients, false, "")
+	first, err := route.pick(route.clients, false, "")
 	if err != nil {
 		return PortForwardInfo{}, err
 	}
@@ -138,35 +164,54 @@ func (mgr *pfManager) startService(info PortForwardInfo, resolve func() ([]forwa
 	if _, _, err = first.tunnel.address(); err != nil {
 		return PortForwardInfo{}, err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", info.LocalPort))
+	info, err = mgr.listen(sess)
 	if err != nil {
 		return PortForwardInfo{}, err
 	}
-	context.AfterFunc(ctx, func() { _ = listener.Close() })
+	started = true
+	mgr.notify()
+	return route.snapshot(info), nil
+}
+
+// listen opens the session's local port and serves it until the session ends.
+func (mgr *pfManager) listen(sess *pfSession) (PortForwardInfo, error) {
+	route := sess.service
+	mgr.mu.Lock()
+	info := sess.info
+	mgr.mu.Unlock()
+	listener, err := (&net.ListenConfig{}).Listen(route.ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", info.LocalPort))
+	if err != nil {
+		return PortForwardInfo{}, err
+	}
 	info.LocalPort = uint16(listener.Addr().(*net.TCPAddr).Port)
 	info.Status = "ready"
 	mgr.mu.Lock()
 	if mgr.sessions[info.ID] != sess {
 		mgr.mu.Unlock()
+		_ = listener.Close()
 		return PortForwardInfo{}, context.Canceled
 	}
 	sess.info = info
+	sess.listener = listener
 	mgr.mu.Unlock()
-	started = true
 	go func() {
 		err := route.serve(listener)
-		if ctx.Err() != nil {
+		if route.ctx.Err() != nil {
 			return
 		}
-		cancel()
-		mgr.mu.Lock()
-		sess.info.Status = "error"
-		sess.info.Error = fmt.Sprintf("local listener stopped: %v", err)
-		mgr.mu.Unlock()
-		mgr.notify()
+		mgr.fail(sess, fmt.Errorf("local listener stopped: %w", err))
 	}()
+	return info, nil
+}
+
+// fail ends a session but keeps it listed, so the user sees why it stopped.
+func (mgr *pfManager) fail(sess *pfSession, err error) {
+	sess.close()
+	mgr.mu.Lock()
+	sess.info.Status = "error"
+	sess.info.Error = err.Error()
+	mgr.mu.Unlock()
 	mgr.notify()
-	return route.snapshot(info), nil
 }
 
 // Pod projections omit labels, so a namespace is the narrowest safe filter
@@ -219,6 +264,10 @@ func (r *serviceForward) refresh() bool {
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
 	targets, err := r.resolve()
+	r.mu.Lock()
+	previous := r.current
+	r.mu.Unlock()
+	gone := err == nil && !slices.Contains(targets, previous) && !r.alive(previous)
 	problem := ""
 	if err != nil {
 		problem = err.Error()
@@ -231,7 +280,9 @@ func (r *serviceForward) refresh() bool {
 		// Keep established connections alive while the replacement cache fills.
 		targets = r.targets
 	}
-	if err == nil && r.mode == forwardSingle && len(targets) > 0 && r.current.name != "" && !slices.Contains(targets, r.current) {
+	// An unready Pod may recover, so Single Pod waits for it instead of moving
+	// the user's session. A deleted one never comes back.
+	if err == nil && r.mode == forwardSingle && r.current.name != "" && !slices.Contains(targets, r.current) && (!gone || r.current != previous) {
 		problem = "Selected Pod is unavailable. Switch to the next ready Pod."
 	}
 	if slices.Equal(r.targets, targets) && r.problem == problem {
@@ -253,7 +304,7 @@ func (r *serviceForward) refresh() bool {
 		if r.current.name == "" {
 			r.current = targets[0]
 		}
-		if r.mode != forwardSingle && !slices.Contains(targets, r.current) {
+		if problem == "" && !slices.Contains(targets, r.current) {
 			r.selectLocked(r.nextLocked())
 		}
 	}
@@ -431,7 +482,7 @@ func (m *ClientManager) NextPortForwardPod(id string) error {
 	sess := m.pf.sessions[id]
 	m.pf.mu.Unlock()
 	if sess == nil || sess.service == nil {
-		return errors.New("service forward is no longer active")
+		return errors.New("port-forward is no longer active")
 	}
 	r := sess.service
 	r.mu.Lock()

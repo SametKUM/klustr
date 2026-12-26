@@ -117,6 +117,9 @@ func NewClientManager() *ClientManager {
 		credRewatch: make(map[string]bool),
 	}
 	m.creds.setOnRefreshed(m.onCredentialsRefreshed)
+	if path, err := pinnedForwardsPath(); err == nil {
+		m.pf.usePins(path)
+	}
 	return m
 }
 
@@ -305,7 +308,16 @@ func (m *ClientManager) Watch(ctx context.Context, contextName string) error {
 	l := m.watchLock(contextName)
 	l.Lock()
 	defer l.Unlock()
-	return m.watchLocked(ctx, contextName, false)
+	_, attached := m.watcher(contextName)
+	if err := m.watchLocked(ctx, contextName, false); err != nil {
+		return err
+	}
+	// Only a fresh connect resumes pins: a re-watch must not restart one the
+	// user stopped.
+	if !attached {
+		m.resumePins(contextName)
+	}
+	return nil
 }
 
 // watchLocked (re)builds a context's watcher under its watch lock. reuseAccess

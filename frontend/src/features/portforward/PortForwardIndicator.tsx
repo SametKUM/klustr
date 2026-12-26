@@ -1,55 +1,58 @@
 import { useMutation } from '@tanstack/react-query'
-import { ExternalLink, Network, Unplug, X } from 'lucide-react'
+import { ExternalLink, Network, Pin, Play, Unplug, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { toast } from 'sonner'
 import { api, type PortForwardInfo } from '@/lib/api'
-import { forwardAddress, forwardURL, routes } from './serviceForward'
+import { forwardAddress, forwardTarget, forwardURL, isRunning, routes } from './serviceForward'
 import { BrowserOpenURL } from '@/lib/runtime'
 import { usePortForwards } from '@/store/portForwards'
+import { useActiveContexts } from '@/store/ui'
 
 export function PortForwardIndicator() {
   const list = usePortForwards((s) => s.list)
-  const stop = useMutation({
-    mutationFn: async (id: string) => {
-      await api.stopPortForward(id)
-    },
-  })
-  const stopAll = useMutation({
-    mutationFn: async (ids: string[]) => {
-      await Promise.all(ids.map((id) => api.stopPortForward(id)))
-    },
+  const activeContexts = useActiveContexts()
+  const run = useMutation({
+    mutationFn: (action: () => Promise<unknown>) => action(),
+    onError: (error) => toast.error(String(error)),
   })
 
-  const active = list.length > 0
-  const hasError = list.some((pf) => pf.status !== 'ready')
-  const busy = stop.isPending || stopAll.isPending
+  const running = list.filter(isRunning)
+  const failed = running.some((pf) => pf.status === 'error' || pf.status === 'degraded')
+  const waiting = running.some((pf) => pf.status !== 'ready')
+  const color = failed
+    ? 'text-destructive'
+    : waiting
+      ? 'text-amber-500'
+      : running.length > 0
+        ? 'text-emerald-500'
+        : 'text-muted-foreground'
 
   return (
     <Popover>
       <PopoverTrigger asChild>
         <Button variant="ghost" size="sm" aria-label="Port-forwards">
-          <Network
-            className={
-              hasError ? 'text-destructive' : active ? 'text-emerald-500' : 'text-muted-foreground'
-            }
-          />
+          <Network className={color} />
           <span className="text-xs">
-            {active ? `${list.length} forward${list.length === 1 ? '' : 's'}` : 'No forwards'}
+            {running.length > 0
+              ? `${running.length} forward${running.length === 1 ? '' : 's'}`
+              : 'No forwards'}
           </span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-[26rem] max-w-[95vw] p-0">
         <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
           <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Active port-forwards
+            Port-forwards
           </span>
-          {list.length > 1 && (
+          {running.length > 1 && (
             <Button
               size="xs"
               variant="ghost"
-              disabled={busy}
-              onClick={() => stopAll.mutate(list.map((pf) => pf.id))}
+              disabled={run.isPending}
+              onClick={() =>
+                run.mutate(() => Promise.all(running.map((pf) => api.stopPortForward(pf.id))))
+              }
               className="-my-1 h-auto gap-1 py-1 text-destructive hover:text-destructive"
             >
               <Unplug />
@@ -57,7 +60,7 @@ export function PortForwardIndicator() {
             </Button>
           )}
         </div>
-        {!active && (
+        {list.length === 0 && (
           <div className="px-3 py-4 text-xs text-muted-foreground">
             No active port-forwards. Start one from a Pod or Service detail panel.
           </div>
@@ -65,17 +68,13 @@ export function PortForwardIndicator() {
         <ul className="max-h-80 overflow-auto">
           {list.map((pf) => (
             <li key={pf.id} className="flex items-start gap-2 border-b border-border px-3 py-2 text-xs last:border-b-0">
-              <ForwardDetails info={pf} />
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label={pf.status === 'error' ? 'Dismiss failed port-forward' : 'Stop port-forward'}
-                disabled={busy}
-                onClick={() => stop.mutate(pf.id)}
-                className="shrink-0"
-              >
-                <X />
-              </Button>
+              <ForwardDetails info={pf} connected={activeContexts.includes(pf.context)} />
+              <ForwardActions
+                info={pf}
+                connected={activeContexts.includes(pf.context)}
+                disabled={run.isPending}
+                run={run.mutate}
+              />
             </li>
           ))}
         </ul>
@@ -84,12 +83,56 @@ export function PortForwardIndicator() {
   )
 }
 
-function ForwardDetails({ info }: { info: PortForwardInfo }) {
+type ActionsProps = {
+  info: PortForwardInfo
+  connected: boolean
+  disabled: boolean
+  run: (action: () => Promise<unknown>) => void
+}
+
+function ForwardActions({ info, connected, disabled, run }: ActionsProps) {
+  const stopped = !isRunning(info)
+  const failed = info.status === 'error'
+  const closeLabel = stopped
+    ? 'Remove pinned port-forward'
+    : failed
+      ? 'Dismiss failed port-forward'
+      : 'Stop port-forward'
+  const pinLabel = info.pinned ? 'Unpin port-forward' : 'Pin port-forward'
+  const startLabel = failed ? 'Retry port-forward' : 'Start port-forward'
+  return (
+    <div className="flex shrink-0 items-center">
+      {info.pinned && connected && (stopped || failed) && (
+        <Button size="icon-xs" variant="ghost" aria-label={startLabel} title={startLabel}
+          disabled={disabled} onClick={() => run(() => api.startPinnedForward(info.id))}>
+          <Play />
+        </Button>
+      )}
+      {!stopped && !failed && (
+        <Button size="icon-xs" variant="ghost" aria-label={pinLabel} aria-pressed={info.pinned}
+          title={info.pinned ? 'Unpin' : 'Pin: start again whenever this context connects'}
+          disabled={disabled}
+          onClick={() => run(() => info.pinned ? api.unpinPortForward(info.id) : api.pinPortForward(info.id))}>
+          <Pin className={info.pinned ? 'fill-current text-primary' : ''} />
+        </Button>
+      )}
+      <Button size="icon-xs" variant="ghost" aria-label={closeLabel} title={closeLabel}
+        disabled={disabled}
+        onClick={() => run(() => stopped ? api.unpinPortForward(info.id) : api.stopPortForward(info.id))}>
+        <X />
+      </Button>
+    </div>
+  )
+}
+
+function ForwardDetails({ info, connected }: { info: PortForwardInfo; connected: boolean }) {
   const url = forwardURL(info)
   const service = info.serviceName
+  const running = isRunning(info)
+  // Direct Pod forwards have no route to describe.
+  const routed = (service || info.workloadKind) && running && info.status !== 'error'
   const unit = info.mode === 'page' ? 'load' : 'connection'
-  const target = service ? 'service/' + service : info.podName
-  const label = `${forwardAddress(info)} → ${target}:${info.remotePort}`
+  const label = `${forwardAddress(info)} → ${forwardTarget(info)}:${info.remotePort}`
   const next = useMutation({
     mutationFn: () => api.nextPortForwardPod(info.id),
     onError: (error) => toast.error(String(error)),
@@ -102,19 +145,22 @@ function ForwardDetails({ info }: { info: PortForwardInfo }) {
           <span className="truncate">{label}</span>
           <ExternalLink className="size-3 shrink-0" />
         </button>
-      ) : <span className="max-w-full truncate font-mono" title={label}>{label}</span>}
+      ) : <span className={`max-w-full truncate font-mono ${running ? '' : 'text-muted-foreground'}`} title={label}>{label}</span>}
       <span className="max-w-full truncate text-muted-foreground">{info.namespace} · {info.context}</span>
-      {service && info.status !== 'error' && <>
-        <span className="text-muted-foreground">{routes.find((route) => route.id === info.mode)?.name} · {info.protocol.toUpperCase()} · {info.readyPods} ready</span>
+      {!running && <span className="text-muted-foreground">
+        {connected ? 'Pinned · Stopped' : 'Pinned · Starts when this context connects'}
+      </span>}
+      {routed && <>
+        {service && <span className="text-muted-foreground">{routes.find((route) => route.id === info.mode)?.name} · {info.protocol.toUpperCase()} · {info.readyPods} ready</span>}
         <div className="flex w-full items-center justify-between gap-2">
           <span className="truncate font-mono" title={info.podName}>
-            {info.status === 'waiting' ? 'Waiting for a Pod' : `${info.podName}:${info.targetPort}`}
+            {info.status === 'waiting' || !info.podName ? 'Waiting for a Pod' : `${info.podName}:${info.targetPort}`}
           </span>
-          <Button size="xs" variant="outline" disabled={!info.nextPod || next.isPending}
+          {info.workloadKind !== 'Pod' && <Button size="xs" variant="outline" disabled={!info.nextPod || next.isPending}
             title={info.nextPod ? 'Close current connections and switch to ' + info.nextPod : 'No other ready Pod'}
             onClick={() => next.mutate()}>
             Next Pod
-          </Button>
+          </Button>}
         </div>
         {info.targets.length > 0 && (
           <details className="w-full text-xs">
@@ -134,7 +180,7 @@ function ForwardDetails({ info }: { info: PortForwardInfo }) {
           </details>
         )}
       </>}
-      {info.error && <span role="status" className="max-w-full break-words text-destructive">{info.error}</span>}
+      {info.error && <span role="status" className={`max-w-full break-words ${info.status === 'waiting' ? 'text-muted-foreground' : 'text-destructive'}`}>{info.error}</span>}
     </div>
   )
 }

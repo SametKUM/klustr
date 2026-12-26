@@ -12,12 +12,28 @@ export function routingMode(mode: Route, protocol: string): Route {
   return mode === 'page' && protocol !== 'http' ? 'single' : mode
 }
 
-// The Service listener binds only IPv4. localhost may reach another app on ::1.
-export function forwardAddress(info: Pick<PortForwardInfo, 'serviceName' | 'localPort'>) {
-  return `${info.serviceName ? '127.0.0.1' : 'localhost'}:${info.localPort}`
+type Address = Pick<PortForwardInfo, 'serviceName' | 'workloadKind' | 'localPort'>
+
+// Service and pinned Pod forwards bind only IPv4. localhost may reach another
+// app on ::1.
+export function forwardAddress(info: Address) {
+  return `${info.serviceName || info.workloadKind ? '127.0.0.1' : 'localhost'}:${info.localPort}`
 }
 
-export function forwardURL(info: Pick<PortForwardInfo, 'serviceName' | 'protocol' | 'localPort'>) {
+export function forwardTarget(info: Pick<PortForwardInfo, 'serviceName' | 'workloadKind' | 'workloadName' | 'podName'>) {
+  if (info.serviceName) return `service/${info.serviceName}`
+  if (info.workloadKind && info.workloadKind !== 'Pod') {
+    return `${info.workloadKind.toLowerCase()}/${info.workloadName}`
+  }
+  return info.workloadName || info.podName
+}
+
+// A pinned forward stays listed while it is stopped or its context is away.
+export function isRunning(info: Pick<PortForwardInfo, 'status'>) {
+  return info.status !== 'stopped'
+}
+
+export function forwardURL(info: Address & Pick<PortForwardInfo, 'protocol'>) {
   if (info.protocol === 'tcp') return null
   return `${info.protocol === 'https' ? 'https' : 'http'}://${forwardAddress(info)}`
 }

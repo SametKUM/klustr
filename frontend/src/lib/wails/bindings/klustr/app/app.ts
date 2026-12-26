@@ -1274,6 +1274,10 @@ export function PauseKEDAScaledObject(contextName: string, $namespace: string, n
     return $Call.ByID(1861190523, contextName, $namespace, name, replicas);
 }
 
+export function PinPortForward(id: string): $CancellablePromise<kube$0.PortForwardInfo> {
+    return $Call.ByID(2022976656, id);
+}
+
 export function PingContext(name: string): $CancellablePromise<kube$0.ServerVersion | null> {
     return $Call.ByID(4084413612, name);
 }
@@ -1419,6 +1423,10 @@ export function StartNodeShell(contextName: string, nodeName: string): $Cancella
     return $Call.ByID(1776672951, contextName, nodeName);
 }
 
+export function StartPinnedForward(id: string): $CancellablePromise<void> {
+    return $Call.ByID(1611990402, id);
+}
+
 export function StartPodDebug(contextName: string, $namespace: string, podName: string, target: string, image: string, shell: string, elevated: boolean): $CancellablePromise<kube$0.DebugSession> {
     return $Call.ByID(1742170837, contextName, $namespace, podName, target, image, shell, elevated);
 }
@@ -1477,6 +1485,10 @@ export function TektonRunState(contextName: string, resource: string, $namespace
 
 export function UninstallHelmRelease(contextName: string, $namespace: string, name: string, keepHistory: boolean): $CancellablePromise<void> {
     return $Call.ByID(3463091826, contextName, $namespace, name, keepHistory);
+}
+
+export function UnpinPortForward(id: string): $CancellablePromise<void> {
+    return $Call.ByID(2627759315, id);
 }
 
 export function UpdateHelmRepos(): $CancellablePromise<void> {
