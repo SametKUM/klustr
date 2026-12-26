@@ -10,6 +10,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 const mocks = vi.hoisted(() => ({
   getServiceForwardPorts: vi.fn(),
   startServicePortForward: vi.fn(),
+  pinPortForward: vi.fn(),
   open: vi.fn(),
   events: new Map<string, (ctx: string, delta?: KubeDelta) => void>(),
 }))
@@ -52,6 +53,11 @@ function startButton() {
   return [...document.querySelectorAll('button')].find((b) => b.textContent === 'Start forwarding')!
 }
 
+function checkbox(text: string) {
+  const label = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes(text))
+  return label?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null
+}
+
 async function choose(label: string, option: string) {
   const trigger = document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!
   await act(async () => {
@@ -67,9 +73,25 @@ it('uses the shared protocol menu and disables page routing for TCP', async () =
   const page = document.querySelectorAll<HTMLInputElement>('input[name="routing"]')[2]
   await choose('Protocol', 'TCP')
   expect(page.disabled).toBe(true)
-  expect(document.querySelector('input[type="checkbox"]')).toBeNull()
+  expect(checkbox('Open in browser')).toBeNull()
   await choose('Protocol', 'HTTP')
+  expect(checkbox('Open in browser')).not.toBeNull()
   expect(page.disabled).toBe(false)
+})
+
+it('pins the started forward only when asked, and keeps it running if pinning fails', async () => {
+  const info = { id: 'pf-1', serviceName: 'web', protocol: 'http', localPort: 8080, remotePort: 80 }
+  mocks.startServicePortForward.mockResolvedValue(info)
+  await act(async () => startButton().click())
+  expect(mocks.pinPortForward).not.toHaveBeenCalled()
+
+  mocks.pinPortForward.mockRejectedValue('disk full')
+  mocks.open.mockClear()
+  await act(async () => checkbox('Pin this forward')!.click())
+  await act(async () => startButton().click())
+  expect(mocks.pinPortForward).toHaveBeenCalledWith('pf-1')
+  expect(mocks.open).toHaveBeenCalledWith('http://127.0.0.1:8080')
+  expect(document.querySelector('[role=alert]')).toBeNull()
 })
 
 it('resets page routing when switching to TLS and opens the assigned HTTPS port', async () => {

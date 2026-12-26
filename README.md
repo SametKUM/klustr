@@ -88,7 +88,7 @@ Klustr is a cross-platform Kubernetes desktop client for working across clusters
 - **Scale, restart and pause/resume.** Replica controls, rolling restart, deployment pause/resume and inline HPA min/max editing.
 - **In-place pod resize.** Change CPU and memory requests and limits through `pods/resize` without recreating the pod, with Deferred / Infeasible status displayed live.
 - **Rollout history and rollback.** Compare revision templates side by side and revert Deployments, StatefulSets and DaemonSets.
-- **Port-forwarding.** Suggested local ports, a persistent header indicator and click-to-open in the browser.
+- **Port-forwarding.** Suggested local ports, a persistent header indicator and click-to-open in the browser. Pinned forwards start again when their context connects and follow replaced Pods.
 
 ### Navigation and customization
 

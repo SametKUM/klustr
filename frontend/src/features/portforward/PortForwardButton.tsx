@@ -17,7 +17,9 @@ import { api, type ContainerPort, type PodDetail } from '@/lib/api'
 import { usePortForwards } from '@/store/portForwards'
 import type { SelectedResource } from '@/store/ui'
 import { BrowserOpenURL } from '@/lib/runtime'
-import { suggestLocalPort } from './serviceForward'
+import { PinOption } from './PinOption'
+import { pinStarted } from './pinForward'
+import { forwardAddress, forwardTarget, forwardURL, suggestLocalPort } from './serviceForward'
 import { ServiceForwardDialog } from './ServiceForwardDialog'
 
 type PortOption = ContainerPort & { containerName: string }
@@ -50,6 +52,7 @@ function PodForwardDialog({ contextName, resource, open, onOpenChange }: DialogP
   const [localPort, setLocalPort] = useState<number>(0)
   const [localPortTouched, setLocalPortTouched] = useState(false)
   const [openInBrowser, setOpenInBrowser] = useState(true)
+  const [pin, setPin] = useState(false)
   const [detail, setDetail] = useState<PodDetail | null>(null)
 
   useEffect(() => {
@@ -96,13 +99,14 @@ function PodForwardDialog({ contextName, resource, open, onOpenChange }: DialogP
   const start = useMutation({
     mutationFn: async () => {
       if (!contextName) throw new Error('no context')
-      return api.startPortForward(contextName, resource.namespace, resource.name, localPort, remotePort)
+      const info = await api.startPortForward(contextName, resource.namespace, resource.name, localPort, remotePort)
+      return pin ? pinStarted(info) : info
     },
     onSuccess: (info) => {
-      toast.success(`Forwarding localhost:${info.localPort} → ${resource.name}:${info.remotePort}`)
-      if (openInBrowser) {
-        BrowserOpenURL(`http://localhost:${info.localPort}`)
-      }
+      toast.success(`Forwarding ${forwardAddress(info)} → ${forwardTarget(info)}:${info.remotePort}`)
+      const url = forwardURL(info)
+      if (openInBrowser && url) BrowserOpenURL(url)
+      setPin(false)
       onOpenChange(false)
     },
   })
@@ -115,6 +119,7 @@ function PodForwardDialog({ contextName, resource, open, onOpenChange }: DialogP
           start.reset()
           setLocalPortTouched(false)
           setOpenInBrowser(true)
+          setPin(false)
         } else {
           setDetail(null)
         }
@@ -208,6 +213,7 @@ function PodForwardDialog({ contextName, resource, open, onOpenChange }: DialogP
           />
           Open in browser after starting
         </label>
+        <PinOption checked={pin} onChange={setPin} />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={start.isPending}>
             Cancel

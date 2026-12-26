@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowUpCircle, Boxes, Folder, Network } from 'lucide-react'
 import { SiGithub } from './brandIcons'
 import { useActiveContexts, useIsAggregated, useUIStore } from '@/store/ui'
+import { isRunning } from '@/features/portforward/serviceForward'
 import { usePortForwards } from '@/store/portForwards'
 import { api, type UpdateResult } from '@/lib/api'
 import { BrowserOpenURL } from '@/lib/runtime'
@@ -18,7 +19,7 @@ export function StatusBar() {
   const isAggregated = useIsAggregated()
   const selectedNamespaces = useUIStore((s) => s.selectedNamespaces)
   const readOnly = useUIStore((s) => s.globalReadOnly)
-  const portForwards = usePortForwards((s) => s.list)
+  const forwardCount = usePortForwards((s) => s.list.filter(isRunning).length)
   const healthByCtx = useUIStore((s) => s.contextHealth)
   const setHealthByCtx = useUIStore((s) => s.setContextHealth)
   const [appVersion, setAppVersion] = useState<string | null>(null)
@@ -222,10 +223,10 @@ export function StatusBar() {
           {soloVersionSuffix}
         </span>
       )}
-      {portForwards.length > 0 && (
+      {forwardCount > 0 && (
         <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
           <Network className="size-3" />
-          {portForwards.length} forward{portForwards.length === 1 ? '' : 's'}
+          {forwardCount} forward{forwardCount === 1 ? '' : 's'}
         </span>
       )}
       {readOnly && (

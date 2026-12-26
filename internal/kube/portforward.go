@@ -1,13 +1,15 @@
 package kube
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,21 +28,25 @@ import (
 const pfReadyTimeout = 10 * time.Second
 
 type PortForwardInfo struct {
-	ID          string              `json:"id"`
-	Context     string              `json:"context"`
-	Namespace   string              `json:"namespace"`
-	PodName     string              `json:"podName"`
-	LocalPort   uint16              `json:"localPort"`
-	RemotePort  uint16              `json:"remotePort"`
-	Status      string              `json:"status"`
-	Error       string              `json:"error"`
-	ServiceName string              `json:"serviceName"`
-	Mode        string              `json:"mode"`
-	Protocol    string              `json:"protocol"`
-	ReadyPods   int                 `json:"readyPods"`
-	NextPod     string              `json:"nextPod"`
-	TargetPort  uint16              `json:"targetPort"`
-	Targets     []ForwardTargetInfo `json:"targets"`
+	ID          string `json:"id"`
+	Context     string `json:"context"`
+	Namespace   string `json:"namespace"`
+	PodName     string `json:"podName"`
+	LocalPort   uint16 `json:"localPort"`
+	RemotePort  uint16 `json:"remotePort"`
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	ServiceName string `json:"serviceName"`
+	// WorkloadKind and WorkloadName are what a pinned Pod forward follows.
+	WorkloadKind string              `json:"workloadKind"`
+	WorkloadName string              `json:"workloadName"`
+	Mode         string              `json:"mode"`
+	Protocol     string              `json:"protocol"`
+	ReadyPods    int                 `json:"readyPods"`
+	NextPod      string              `json:"nextPod"`
+	TargetPort   uint16              `json:"targetPort"`
+	Targets      []ForwardTargetInfo `json:"targets"`
+	Pinned       bool                `json:"pinned"`
 }
 
 type pfChangeFunc func()
@@ -49,10 +55,20 @@ type pfSession struct {
 	info    PortForwardInfo
 	cancel  context.CancelFunc
 	service *serviceForward
+	// done closes once a direct Pod forward has released its local port.
+	done chan struct{}
+	// listener is a route's local port, written under pfManager.mu while the
+	// session is registered.
+	listener net.Listener
 }
 
+// close also releases a route's port right away, so the forward can start
+// again on it without racing the cancellation.
 func (s *pfSession) close() {
 	s.cancel()
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
 }
 
 type portForwarder interface {
@@ -71,6 +87,10 @@ type pfManager struct {
 	sessions map[string]*pfSession
 	counter  uint64
 	onChange pfChangeFunc
+	pins     []pinnedForward
+	pinPath  string
+	// pinMu serializes edits of the pin file; mu only guards the fields.
+	pinMu sync.Mutex
 }
 
 func newPFManager() *pfManager {
@@ -173,6 +193,7 @@ func (mgr *pfManager) start(
 	sess := &pfSession{
 		info:   PortForwardInfo{ID: id, Context: contextName, Namespace: namespace, PodName: podName, Status: "starting", Targets: []ForwardTargetInfo{}},
 		cancel: cancel,
+		done:   make(chan struct{}),
 	}
 	mgr.mu.Lock()
 	mgr.sessions[id] = sess
@@ -211,6 +232,7 @@ func (mgr *pfManager) start(
 	go func() {
 		defer cancel()
 		err := <-resultCh
+		close(sess.done)
 		mgr.mu.Lock()
 		s, ok := mgr.sessions[id]
 		if ok {
@@ -294,20 +316,46 @@ func (mgr *pfManager) stop(id string) {
 
 func (mgr *pfManager) list() []PortForwardInfo {
 	mgr.mu.Lock()
-	out := make([]PortForwardInfo, 0, len(mgr.sessions))
-	for _, s := range mgr.sessions {
-		if s.info.Status == "starting" {
+	out := make([]PortForwardInfo, 0, len(mgr.sessions)+len(mgr.pins))
+	pinned := make(map[string]bool, len(mgr.pins))
+	for _, pin := range mgr.pins {
+		pinned[pin.ID] = true
+		if mgr.sessions[pin.ID] == nil {
+			info := pin.info()
+			info.Pinned = true
+			out = append(out, info)
+		}
+	}
+	for id, s := range mgr.sessions {
+		if s.info.Status == "starting" && !pinned[id] {
 			continue
 		}
 		info := s.info
 		if s.service != nil {
 			info = s.service.snapshot(info)
 		}
+		info.Pinned = pinned[id]
 		out = append(out, info)
 	}
 	mgr.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	// Pinning a forward changes its ID, so order by what the user sees.
+	slices.SortFunc(out, func(a, b PortForwardInfo) int {
+		return cmp.Or(cmp.Compare(a.LocalPort, b.LocalPort), cmp.Compare(a.ID, b.ID))
+	})
 	return out
+}
+
+func (mgr *pfManager) get(id string) (PortForwardInfo, error) {
+	for _, info := range mgr.list() {
+		if info.ID != id {
+			continue
+		}
+		if info.Status == "error" {
+			return PortForwardInfo{}, errors.New(info.Error)
+		}
+		return info, nil
+	}
+	return PortForwardInfo{}, context.Canceled
 }
 
 // stopForContext closes every port-forward of the given context, so a

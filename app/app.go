@@ -405,6 +405,18 @@ func (a *App) StopPortForward(id string) {
 	a.clients.StopPortForward(id)
 }
 
+func (a *App) PinPortForward(id string) (kube.PortForwardInfo, error) {
+	return a.clients.PinPortForward(id)
+}
+
+func (a *App) UnpinPortForward(id string) error {
+	return a.clients.UnpinPortForward(id)
+}
+
+func (a *App) StartPinnedForward(id string) error {
+	return a.clients.StartPinnedForward(id)
+}
+
 func (a *App) ListPortForwards() []kube.PortForwardInfo {
 	return a.clients.ListPortForwards()
 }

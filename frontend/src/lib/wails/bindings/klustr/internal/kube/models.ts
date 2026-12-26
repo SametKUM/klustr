@@ -3837,12 +3837,19 @@ export interface PortForwardInfo {
     "status": string;
     "error": string;
     "serviceName": string;
+
+    /**
+     * WorkloadKind and WorkloadName are what a pinned Pod forward follows.
+     */
+    "workloadKind": string;
+    "workloadName": string;
     "mode": string;
     "protocol": string;
     "readyPods": number;
     "nextPod": string;
     "targetPort": number;
     "targets": ForwardTargetInfo[] | null;
+    "pinned": boolean;
 }
 
 /**
