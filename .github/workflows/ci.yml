@@ -107,9 +107,9 @@ jobs:
         run: go test -race ./internal/...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: v2.15.0
+          version: v2.16.0
 
       # The frontend calls Go through bindings that `wails3 generate bindings`
       # writes from the Go source; they must be regenerated whenever a bound
@@ -150,9 +150,9 @@ jobs:
         run: go test -run "ConPTY|Terminal|WindowsShell|LoginShell|EnvKey|WindowsExec|WindowsLaunch|NewConsole|Sweep|WSLEnv" ./internal/kube/
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: v2.15.0
+          version: v2.16.0
           args: ./internal/...
 
   vulncheck:
